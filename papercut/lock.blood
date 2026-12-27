@@ -1,0 +1,123 @@
+namespace papercut
+
+/// `papercut.lock`: the URL and hash of everything named in `papercut.json`. It's committed, so every
+/// machine gets the same files.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Lock {
+    minecraft: LockedVersion
+    /// Empty in mache's own lock.
+    mache: Option<LockedMache> = .None
+    artifacts: Vec<LockedArtifact>
+    /// Versions that can change. Only their names are here, so everyone can use their own build.
+    snapshots: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct LockedVersion { id: str, url: str, sha1: str }
+
+/// The mache Gradle has to use too. `path` is set if it's a folder.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct LockedMache { name: str, path: str = "" }
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct LockedArtifact { name: str, url: str, sha256: str }
+
+@derive(std.Json)
+priv struct Manifest { versions: Vec<ManifestVersion> }
+
+@derive(std.Json)
+priv struct ManifestVersion { id: str, url: str, sha1: str }
+
+/// The lock being used and updated: `old` is what the file said, `new` what this run needed.
+/// `theirs` is mache's own lock, so a new mache version brings its pins along.
+pub struct Pins { path: str, old: Option<Lock>, theirs: Option<Lock>, new: Lock }
+
+pub fn Pins.open(path: str) -> Pins needs { std.sys.Fs } fails { Problem } {
+    let old = read_lock(path)?
+    Pins { path: path.clone(), old, theirs: .None, new: Lock { minecraft: LockedVersion { id: "", url: "", sha1: "" }, artifacts: [] } }
+}
+
+priv fn read_lock(path: str) -> Option<Lock> needs { std.sys.Fs } fails { Problem } {
+    if !exists(path) { return .None }
+    let text = read_text(path)?
+    .Some(std.json.decode<Lock>(text) catch { e => fail problem("$path: ${e.format()}") })
+}
+
+pub fn Pins.follow(mut pins: Pins, path: str) needs { std.sys.Fs } fails { Problem } { pins.theirs = read_lock(path)? }
+
+/// Writes the lock if this run needed something different.
+pub fn Pins.save(pins: Pins) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if pins.write()? { say("Updated ${leaf(pins.path)}") }
+}
+
+pub fn Pins.write(pins: Pins) -> bool needs { std.sys.Fs } fails { Problem } {
+    if pins.old is .Some(old) && old == pins.new { return false }
+    write_file(pins.path, std.bytes.of_str(pretty_json(pins.new)))?
+    true
+}
+
+pub fn Pins.version(mut pins: Pins, manifest_url: str, id: str) needs { http.Client } fails { Problem } {
+    for lock in [pins.old.clone(), pins.theirs.clone()] {
+        if lock is .Some(known) && known.minecraft.id == id {
+            pins.new.minecraft = known.minecraft.clone()
+            return
+        }
+    }
+    let .Some(bytes) = download(manifest_url)? else { fail problem("there's no version list at $manifest_url") }
+    let text = std.text.from_utf8(bytes) catch { _ => fail problem("$manifest_url isn't a version list") }
+    let manifest = std.json.decode<Manifest>(text) catch { e => fail problem("$manifest_url: ${e.format()}") }
+    for version in manifest.versions {
+        if version.id == id {
+            pins.new.minecraft = LockedVersion { id: version.id.clone(), url: version.url.clone(), sha1: version.sha1.clone() }
+            return
+        }
+    }
+    fail problem("there's no Minecraft version $id in $manifest_url")
+}
+
+/// The file for a Maven artifact. A release never changes, so the first download decides its hash, and
+/// every later one has to match. A snapshot is the newest build there is.
+pub fn Pins.artifact(mut pins: Pins, store: Store, name: str) -> Remote needs { Machine } fails { Problem } {
+    if is_snapshot(name) {
+        if !pins.new.snapshots.contains(name) { pins.new.snapshots.push(name.clone()) }
+        return find_snapshot(store, name)?
+    }
+    // A fork can name an artifact that its upstream already has.
+    if pins.new.artifacts.find({ one => one.name == name }) is .Some(known) { return known.remote() }
+    let found = locked_in(pins.old, name) ?? locked_in(pins.theirs, name) ?? lock_artifact(store, name)?
+    check_local(store, found)?
+    pins.new.artifacts.push(found.clone())
+    found.remote()
+}
+
+priv fn locked_in(lock: Option<Lock>, name: str) -> Option<LockedArtifact> { lock?.artifacts.find({ one => one.name == name }) }
+
+pub fn LockedArtifact.remote(a: LockedArtifact) -> Remote { Remote { url: a.url.clone(), algorithm: .Sha256, hash: a.sha256.clone() } }
+
+priv fn lock_artifact(store: Store, name: str) -> LockedArtifact needs { Machine } fails { Problem } {
+    say("Locking $name")
+    let found = find_artifact(store.repositories, name)?
+    let file = store.add(found.url, found.bytes)?
+    LockedArtifact { name: name.clone(), url: file.url.clone(), sha256: file.hash.clone() }
+}
+
+/// Fails if the local Maven repository comes first and has a different file for a locked release.
+/// Otherwise papercut would ignore that file without saying so.
+priv fn check_local(store: Store, locked: LockedArtifact) needs { Machine } fails { Problem } {
+    for repository in store.repositories {
+        if repository != MAVEN_LOCAL {
+            if locked.url.starts_with("${without_end(repository, "/")}/") { return }
+            continue
+        }
+        let file = "${maven_local()?}/${artifact_path(locked.name)?}"
+        if exists(file) {
+            if store.keep(file)?.hash == locked.sha256 { return }
+            fail problem("$file isn't the ${locked.name} in papercut.lock. Releases don't change, so give your own build a -SNAPSHOT version")
+        }
+        if locked.url.starts_with("$MAVEN_LOCAL/") && !exists(store.path_of(locked.remote())) { fail problem("${locked.name} was locked from someone's local Maven repository, and it isn't in yours: $file") }
+    }
+}

@@ -1,0 +1,671 @@
+namespace papercut
+
+priv const MINIMAL: str = "{
+  'name': 'x', 'downloads': { 'repositories': ['https://r'] },
+  'minecraft': {
+    'version': '26.3', 'side': 'server',
+    'codebook': 'a:b:1', 'codebookArgs': ['--input={input}'], 'constants': 'a:c:1', 'decompiler': 'a:d:1', 'decompilerArgs': ['--x=true'],
+    'patches': { 'sources': 'patches' }, 'output': 'out'
+  }
+}"
+
+/// JSON is easier to read here with single quotes.
+priv fn quoted(text: str) -> str { text.replace("'", "\"") }
+
+priv fn parse(text: str) -> Config fails { Problem } { read_config(CONFIG, quoted(text))? }
+
+/// Some of a config's settings, or its error.
+priv fn result(source: str) -> str {
+    try {
+        let config = parse(source)?
+        "${config.name} ${config.minecraft.version} ${config.minecraft.side}"
+    } catch { Problem { message } => message }
+}
+
+test "a config returns its settings" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert result(MINIMAL) == "x 26.3 server"
+    }
+}
+
+priv const PROJECT: str = "{
+  'name': 'y', 'downloads': { 'repositories': ['https://r'] }, 'minecraft': { 'side': 'server', 'mache': 'a:mache:1', 'patches': 'p', 'output': 'out' }
+}"
+
+test "a project on top of mache" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let patches = parse(PROJECT)?.minecraft.patches
+        assert "${patches.sources} ${patches.resources} ${patches.features} ${patches.rejects}" == "p/sources p/resources p/features p/rejected"
+        assert result(PROJECT.replace("'mache': 'a:mache:1'", "'mache': 'a:mache:1', 'version': '26.3'")).contains("already sets")
+        for (field, value) in [("manifestUrl", "'https://m'"), ("codebookArgs", "['a']"), ("decompilerArgs", "['a']"), ("constants", "'a:b:1'")] {
+            assert result(PROJECT.replace("'mache': 'a:mache:1'", "'mache': 'a:mache:1', '$field': $value")).contains("already sets")
+            assert result(FORK.replace("'patches': 'p'", "'patches': 'p', '$field': $value")).contains("come from y")
+        }
+        assert result(PROJECT.replace("'mache': 'a:mache:1',", "")).contains("needs either mache")
+        assert result(MINIMAL.replace(", 'decompilerArgs': ['--x=true']", "")).contains("decompilerArgs")
+        let separate = PROJECT.replace("'p'", "{ 'sources': 'p/sources' }")
+        assert parse(separate)?.minecraft.patches.rejects == "p/rejected"
+        assert parse(PROJECT)?.downloads.cache_changing_modules_for.seconds == 86400
+        assert parse(PROJECT.replace("['https://r']", "['https://r'], 'cacheChangingModulesFor': [10, 'minutes']"))?.downloads.cache_changing_modules_for.seconds == 600
+        for wrong in ["10", "[10]", "[-1, 'days']", "[1, 'weeks']"] {
+            assert result(PROJECT.replace("['https://r']", "['https://r'], 'cacheChangingModulesFor': $wrong")).contains("seconds, minutes, hours or days")
+        }
+        let updating = PROJECT.replace("'name': 'y'", "'name': 'y', 'updatingFrom': 'abc'")
+        assert parse(updating)?.updating_from == "abc"
+        assert parse(FORK.replace("'name': 'z'", "'name': 'z', 'updatingFrom': 'abc'"))?.updating_from == "abc"
+        assert all_tasks(parse(MINIMAL)?) == [Task.Sources]
+        assert result(MINIMAL.replace("{ 'sources': 'patches' }", "'patches'")).contains("only has patches for sources")
+        assert all_tasks(parse(separate)?) == [Task.Sources]
+        assert parse(MINIMAL.replace("'name': 'x'", "'name': 'x', 'updatingFrom': 'abc'"))?.updating_from == "abc"
+    }
+}
+
+priv const FORK: str = "{
+  'name': 'z', 'downloads': { 'repositories': ['https://r'] },
+  'upstream': { 'name': 'y', 'git': 'https://example.com/y.git', 'commit': '0123456789abcdef0123456789abcdef01234567' },
+  'minecraft': { 'patches': 'p', 'output': 'out' },
+  'upstreamDirs': [{ 'from': 'api', 'patches': 'q', 'output': 'y-api' }]
+}"
+
+test "patch options belong to a patch set" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let defaults = FORK.replace("'name': 'z'", "'name': 'z', 'patchDefaults': { 'gitFilePatches': true, 'filterFeaturePatches': false }")
+        let all = parse(defaults)?
+        assert all.checkout(.Sources).git_patches && all.checkout(.Resources).git_patches && all.checkout(.DirFiles(0)).git_patches
+        assert !all.checkout(.Sources).filter && !all.checkout(.DirFeatures(0)).filter
+        let one = parse(defaults.replace("'patches': 'q'", "'patches': { 'path': 'q', 'gitFilePatches': false }"))?
+        assert one.checkout(.Sources).git_patches && !one.checkout(.DirFiles(0)).git_patches && !one.checkout(.DirFeatures(0)).filter
+        assert one.upstream_dirs[0].patches.files == "q/files" && one.upstream_dirs[0].patches.rejects == "q/rejected"
+        assert result(FORK.replace("'patches': 'q'", "'patches': { 'path': 'q', 'gitPatches': true }")).contains("gitPatches")
+        assert result(FORK.replace("'name': 'z'", "'name': 'z', 'patchDefaults': { 'gitPatches': true }")).contains("gitPatches")
+    }
+}
+
+test "a fork" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let config = parse(FORK)?
+        assert config.upstream_dirs[0].patches.files == "q/files" && config.upstream_dirs[0].patches.features == "q/features"
+        assert config.checkout(.Sources).filter && !config.checkout(.Sources).git_patches
+        config.move_under("/store")
+        assert config.minecraft.patches.sources == "/store/p/sources"
+        assert config.minecraft.access_transformers == "" && config.upstream_dirs[0].output == "y-api"
+        assert result(FORK.replace("01234567'", "'")).contains("40-character")
+        assert result(FORK.replace("'patches': 'p'", "'patches': 'p', 'mache': 'a:mache:1'")).contains("come from y")
+    }
+}
+
+/// The names of the tasks some targets run.
+priv fn tasks_for(targets: [str]) -> str fails { Problem } {
+    let config = parse(FORK)?
+    std.text.join([config.name_of(task) for task in plan(config, targets)?], " ")
+}
+
+test "resources come without code and Mojang's signature" {
+    assert is_resource("data/a.json", false) && is_resource("META-INF/LICENSE", true)
+    assert !is_resource("net/A.class", true) && !is_resource("META-INF/LICENSE", false)
+    assert !is_resource("META-INF/MOJANGCS.SF", true) && !is_resource("META-INF/MOJANGCS.RSA", true)
+}
+
+test "Paperclip patches what differs from Mojang's" {
+    let theirs = [Bundled { hash: "1", id: "g:a:1", path: "g/a/1/a-1.jar" }, Bundled { hash: "2", id: "g:a:1:linux", path: "g/a/1/a-1-linux.jar" }, Bundled { hash: "3", id: "26.4", path: "26.4/server.jar" }]
+    let found = [("g:a:1", "1"), ("g:a:2", "1"), ("g:a:2:linux", "2"), ("26.4", "3"), ("g:b:1", "none"), ("g:a:2:mac", "none"), ("26.5", "none")]
+    for (id, hash) in found {
+        let old = counterpart(theirs, Bundled { hash: "", id: id.clone(), path: "" })
+        assert (match old { .Some(one) => one.hash.clone(), .None => "none" }) == hash
+    }
+    let new = Bundled { hash: "4", id: "g:a:2", path: "g/a/2/a-2.jar" }
+    assert patch_path(Replaced { list: LIBRARIES, old: theirs[0].clone(), new }) == "g/a/2/a-1.jar.patch"
+}
+
+test "the store keeps what's used" {
+    let day = DAY_SECONDS
+    let now = 1000 * day
+    let names = [one.path.clone() for one in to_remove([
+        Kept { path: "today", used: now, size: STORE_LIMIT },
+        Kept { path: "new", used: now - 2 * day, size: 5 },
+        Kept { path: "unused", used: now - 32 * day, size: 5 },
+        Kept { path: "old", used: now - 30 * day, size: 5 },
+    ], now)]
+    // Today's fill it up by themselves, so everything else goes
+    assert names == ["unused", "old", "new"]
+    let few = to_remove([Kept { path: "a", used: now - 32 * day, size: 5 }, Kept { path: "b", used: now - 30 * day, size: STORE_LIMIT }], now)
+    assert few.len() == 1 && few[0].path == "a"
+}
+
+test "the cleanup removes versions of papercut that weren't used for a while" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let versions = "${temp.path()}/bin"
+        for name in ["own", "old", "new"] { write_file("$versions/$name/papercut", [])? }
+        let long_ago = std.time.Timestamp { ns: (now_seconds() - 32 * DAY_SECONDS) * 1_000_000_000 }
+        for name in ["own", "old"] { std.sys.Fs.set_times("$versions/$name", .Omit, .At(long_ago))? }
+        clean_up_versions(versions, "$versions/own/papercut")?
+        assert exists("$versions/own") && exists("$versions/new") && !exists("$versions/old")
+        // One that's somewhere else, such as a local build, isn't marked
+        clean_up_versions(versions, "/elsewhere/papercut")?
+        assert exists("$versions/own")
+    }
+}
+
+test "targets choose tasks" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let minecraft = "minecraft:resources minecraft:sources minecraft:features"
+        assert tasks_for([])? == "$minecraft y-api:files y-api:features"
+        assert tasks_for(["minecraft"])? == minecraft
+        assert tasks_for(["features"])? == minecraft
+        assert tasks_for(["files"])? == "minecraft:resources minecraft:sources"
+        assert tasks_for(["y-api:files"])? == "y-api:files"
+        assert tasks_for(["y-api:features", "sources"])? == "minecraft:sources y-api:files y-api:features"
+        assert (try tasks_for(["single-files"])) is .Err(_)
+        assert (try tasks_for(["x-api"])) is .Err(_)
+    }
+}
+
+priv fn parsed(args: Vec<str>) -> Cli fails { cli.Usage } { cli.parse<Cli>(args)? }
+
+test "command options" {
+    let .Apply { targets, fuzzy: .Some(score), downloads } = parsed(["apply", "sources", "--fuzzy=0.7", "--refresh-dependencies"])? else { assert false; return }
+    assert targets.targets[0] == "sources" && score.value == 0.7f32 && downloads.refresh_dependencies
+    let .Apply { targets: after, fuzzy: .Some(usual), .. } = parsed(["apply", "--fuzzy", "resources"])? else { assert false; return }
+    assert after.targets[0] == "resources" && usual.value == diffpatch.Options {}.min_score
+    assert parsed(["apply"])? is .Apply { fuzzy: .None, .. }
+    for bad in ["apply --fuzzy=2", "apply --fuzzy=x", "rebuild --force", "wrapper 1 2", "gradle x", "nope", ""] {
+        assert (try parsed([word.clone() for word in bad.split(" ") if word != ""])) is .Err(_)
+    }
+}
+
+test "userdev options" {
+    let .Userdev(files) = parsed(["userdev", "--bundle", "b", "--java", "j"])? else { assert false; return }
+    assert files.bundle == "b" && files.java == "j" && files.mache is .None
+    assert parsed(["userdev", "--bundle", "b", "--java", "j", "--mache", "m", "--codebook", "c", "--constants", "u", "--decompiler", "d"])? is .Userdev(_)
+    assert (try parsed(["userdev", "--bundle", "b", "--java", "j", "--mache", "m"])) is .Err(_)
+    assert (try parsed(["userdev", "--bundle", "b"])) is .Err(_)
+}
+
+test "Gradle's commands" {
+    let .DevBundle { bundler, sources, libraries, out } = parsed(["dev-bundle", "--bundler", "j", "--source", "a", "--source", "b", "--libraries", "l", "--output", "o"])? else { assert false; return }
+    assert sources.len() == 2 && sources[0] == "a" && sources[1] == "b" && bundler == "j" && libraries == "l" && out.output == "o"
+    let .ServerJar(server) = parsed(["server-jar", "--output", "s.jar"])? else { assert false; return }
+    let .MinecraftJar(minecraft) = parsed(["minecraft-jar", "--output", "m.jar"])? else { assert false; return }
+    assert server.output == "s.jar" && minecraft.output == "m.jar"
+    assert (try parsed(["server-jar"])) is .Err(_)
+}
+
+test "config mistakes are explained" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert result("{\n  'name': 1\n}").starts_with("papercut.json:2: name: expected str")
+        assert result("").starts_with("papercut.json:1: ")
+        assert result(MINIMAL.replace("'name': 'x'", "'name': 'x', 'nmae': 'y'")).contains("nmae")
+        assert result(MINIMAL.replace(", 'output': 'out'", "")).contains("output")
+        assert result(MINIMAL.replace("'side': 'server'", "'side': 'both'")).contains("minecraft.side")
+        assert result(PROJECT.replace("'side': 'server', ", "")).contains("minecraft.side")
+        let local = FORK.replace("'git': 'https://example.com/y.git', 'commit': '0123456789abcdef0123456789abcdef01234567'", "'path': '../y'")
+        assert result(local) == "z  "
+        assert result(local.replace("'path': '../y'", "'path': '../y', 'git': 'x'")).contains("either a path")
+        assert result(local.replace(", 'path': '../y'", "")).contains("needs git")
+    }
+}
+
+/// The keys an object can have, from its schema.
+priv fn in_schema(schema: std.json.Value, path: [str]) -> Vec<str> fails { NotFound } {
+    let at = schema.clone()
+    for name in path {
+        at = at.get("properties")?.get(name)?
+        // Either text or an object, and a list of objects
+        if at.get_view("anyOf") is .Some(_) { at = at.get("anyOf")?.at(1)? }
+        if at.get_view("items") is .Some(_) { at = at.get("items")? }
+    }
+    keys_of(at.get("properties")?)
+}
+
+priv fn keys_of(value: std.json.Value) -> Vec<str> {
+    let .Object { keys, .. } = value else { return [] }
+    let out = [keys[i].clone() for i in 0..keys.len() if keys[i] != "$$schema" && keys[i] != "path"]
+    out.sort()
+    out
+}
+
+test "the schema has every setting" {
+    provide { std.sys.Host } {
+        let schema = std.json.Value.parse(SCHEMA)?
+        let config = parse(FORK.replace("'patches': 'p'", "'dependencies': {}, 'patches': 'p'").replace("'upstreamDirs'", "'upstreamFiles': [{ 'from': 'a', 'patch': 'b', 'output': 'c' }], 'upstreamDirs'"))?
+        let written = std.json.Value.parse(std.json.encode(config))?
+        assert in_schema(schema, [])? == keys_of(written)
+        assert in_schema(schema, ["downloads"])? == keys_of(written.get("downloads")?)
+        assert in_schema(schema, ["patchDefaults"])? == keys_of(written.get("patchDefaults")?)
+        assert in_schema(schema, ["upstream"])? == keys_of(written.get("upstream")?)
+        assert in_schema(schema, ["minecraft"])? == keys_of(written.get("minecraft")?)
+        assert in_schema(schema, ["minecraft", "patches"])? == keys_of(written.get("minecraft")?.get("patches")?)
+        assert in_schema(schema, ["minecraft", "dependencies"])? == keys_of(written.get("minecraft")?.get("dependencies")?)
+        assert in_schema(schema, ["upstreamFiles"])? == keys_of(written.get("upstreamFiles")?.at(0)?)
+        assert in_schema(schema, ["upstreamDirs"])? == keys_of(written.get("upstreamDirs")?.at(0)?)
+        assert in_schema(schema, ["upstreamDirs", "patches"])? == keys_of(written.get("upstreamDirs")?.at(0)?.get("patches")?)
+
+        let own = std.json.Value.parse(read_text("schema/config.schema.json")?)?
+        let user = std.json.Value.parse(std.json.encode(User {}))?
+        assert in_schema(own, [])? == keys_of(user) && in_schema(own, ["downloads"])? == keys_of(user.get("downloads")?)
+    }
+}
+
+priv fn path(coordinate: str) -> str { artifact_path(coordinate) ?? "bad" }
+
+test "artifact paths" {
+    assert path("org.vineflower:vineflower:1.12.0") == "org/vineflower/vineflower/1.12.0/vineflower-1.12.0.jar"
+    assert path("io.papermc.codebook:codebook-cli:2.1.0:all") == "io/papermc/codebook/codebook-cli/2.1.0/codebook-cli-2.1.0-all.jar"
+    assert path("io.papermc.x:y:1@zip") == "io/papermc/x/y/1/y-1.zip"
+    assert path("a:b") == "bad"
+}
+
+test "repositories" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert result(MINIMAL.replace(", 'downloads': { 'repositories': ['https://r'] }", "")).contains("has to list")
+        assert result(MINIMAL.replace("['https://r']", "['http://a']")).contains("https://")
+        assert result(MINIMAL.replace("['https://r']", "[]")).contains("has to list")
+        assert parse(MINIMAL.replace("['https://r']", "['mavenLocal', 'https://a']"))?.downloads.repositories[0] == MAVEN_LOCAL
+        assert parse(PROJECT.replace("'mache': 'a:mache:1'", "'mache': { 'path': '../mache' }"))?.minecraft.mache is .Some(.Folder("../mache"))
+        assert result(PROJECT.replace("'mache': 'a:mache:1'", "'mache': { 'paht': '../mache' }")).contains("paht")
+        for wrong in ["26.4.1+build.1", "a:mache:1@zip", "a:mache:1:all"] { assert result(PROJECT.replace("a:mache:1", wrong)).contains("minecraft.mache") }
+    }
+}
+
+test "snapshots" {
+    assert is_snapshot("a:b:1-SNAPSHOT:all@zip") && is_snapshot("io.papermc:mache:26.4.1+build.local-SNAPSHOT@zip")
+    assert !is_snapshot("a:b:1") && !is_snapshot("a:b-SNAPSHOT:1")
+    let metadata = "<snapshotVersions><snapshotVersion><classifier>all</classifier><extension>jar</extension><value>1-20260919.1-2</value></snapshotVersion><snapshotVersion><extension>jar</extension><value>1-20260919.1-3</value></snapshotVersion></snapshotVersions>"
+    assert (newest_build(metadata, "a:b:1-SNAPSHOT:all")? ?? "") == "1-20260919.1-2"
+    assert (newest_build(metadata, "a:b:1-SNAPSHOT")? ?? "") == "1-20260919.1-3"
+    assert newest_build(metadata, "a:b:1-SNAPSHOT@zip")? is .None
+}
+
+test "a JDK's exact version" {
+    assert jdk_version("JAVA_VERSION=\"25.0.5.1\"\nIMPLEMENTOR=\"JetBrains s.r.o.\"\nJAVA_RUNTIME_VERSION=\"25.0.5.1+1-b635.102\"\n") == "25.0.5.1+1-b635.102 JetBrains s.r.o."
+    assert jdk_version("IMPLEMENTOR=\"N/A\"\nJAVA_VERSION=\"9.0.4\"") == "9.0.4 N/A"
+    assert jdk_version("something else") == ""
+}
+
+test "a published mache means the same" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty, std.sys.MemFs } {
+        write_file("own/$CONFIG", std.bytes.of_str(quoted(MINIMAL)))?
+        let own = Mache.open("own")?
+        let published = std.json.encode(Mache.of(parse(MINIMAL)?.minecraft))
+        write_file("zip/$PUBLISHED_MACHE", std.bytes.of_str(published))?
+        let read = Mache.open("zip")?
+        assert own.patches == "own/patches" && read.patches == "zip/patches"
+        read.patches = own.patches.clone()
+        assert std.json.encode(read) == std.json.encode(own)
+
+        let .Err(e) = try Mache.parse("m", published.replace("\"dataVersion\":1", "\"dataVersion\":2")) else { assert false; return }
+        assert e.message.contains("data version 2")
+        // From before papercut
+        let .Err(old) = try Mache.parse("m", "{\"minecraftVersion\":\"26.3\"}") else { assert false; return }
+        assert old.message.contains("data version 0")
+    }
+}
+
+test "mache's own settings" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert parse(MINIMAL.replace("'side': 'server',", "'side': 'server', 'dependencies': { 'compileOnly': ['e:f:2'], 'implementation': ['g:h:3'], 'runtimeOnly': ['i:j:4'] },"))?.minecraft.dependencies.for_compiling() == ["e:f:2", "g:h:3"]
+        assert result(PROJECT.replace("'mache': 'a:mache:1'", "'mache': 'a:mache:1', 'dependencies': { 'runtimeOnly': ['e:f:2'] }")).contains("already sets")
+    }
+}
+
+test "mache's rejected patches go next to its patches" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert parse(MINIMAL.replace("'patches' }", "'versions/1/patches' }"))?.minecraft.patches.rejects == "versions/1/rejected"
+    }
+}
+
+test "the local Maven repository" {
+    assert local_repository("<settings><!-- <localRepository>/path/to/local/repo</localRepository> --></settings>", "f")? == ""
+    assert local_repository("<settings><!-- a --><localRepository> /m2 </localRepository><!-- b --></settings>", "f")? == "/m2"
+    assert local_repository("<settings><localRepository>/a&amp;b</localRepository></settings>", "f")? == "/a&b"
+    assert (try local_repository("<settings><!-- ", "f")) is .Err(_)
+    provide { std.sys.Env.Empty } {
+        assert fill_in("$${user.home}/repo", "/me", "f")? == "/me/repo"
+        assert fill_in("/repo", "/me", "f")? == "/repo"
+        assert (try fill_in("$${nope}/repo", "/me", "f")) is .Err(_)
+    }
+}
+
+priv fn user_result(text: str) -> str {
+    try { std.json.encode(read_user("config.json", quoted(text))?) } catch { Problem { message } => message }
+}
+
+test "the user's own settings" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        let user = read_user("config.json", quoted("{
+          'store': '/big/', 'downloads': { 'cacheChangingModulesFor': [10, 'minutes'], 'mirrors': { 'https://a.com': 'https://m.com/a/', 'https://a.com/b/': 'https://m.com/b' } }
+        }"))?
+        assert user.downloads.cache_changing_modules_for == .Some(Period { seconds: 600 })
+        assert user.mirrored("https://a.com/x/y.jar") == "https://m.com/a/x/y.jar"
+        assert user.mirrored("https://a.com/b/y.jar") == "https://m.com/b/y.jar"
+        assert user.mirrored("https://a.com.example/y.jar") == "https://a.com.example/y.jar"
+        assert user_result("{ 'store': 'here' }").contains("full path")
+        assert user_result("{ 'downloads': { 'mirrors': { 'https://a': 'http://b' } } }").contains("https://")
+        assert user_result("{ 'downloads': { 'repositories': [] } }").contains("repositories")
+        assert user_result("").contains("config.json:1")
+
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me")])?) } { assert Store.open(user)?.root == "/big/v1" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PAPERCUT_STORE", "/s")])?) } { assert Store.open(user)?.root == "/s/v1" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PAPERCUT_STORE", ""), ("HOME", "/me")])?) } { assert Store.open(user)?.root == "/big/v1" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me")])?) } { assert user_config_path() == .Some("/me/.config/papercut/config.json") }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me"), ("XDG_CONFIG_HOME", "/x")])?) } { assert user_config_path() == .Some("/x/papercut/config.json") }
+    }
+}
+
+test "downloads from a mirror" {
+    let user = User {}
+    user.downloads.mirrors.insert("https://a.com", "https://m.com/a")
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/a/x", 200, "from the mirror")
+        http.ClientStubCtrl.on_get("/y", 200, "from the real one")
+        provide { Mirrors(user) } {
+            assert download("https://a.com/x")? == .Some(b"from the mirror".to_vec())
+            assert download("https://b.com/y")? == .Some(b"from the real one".to_vec())
+            assert http.Client.execute_all([request("https://a.com/x")], 1).len() == 1
+        }
+        assert [sent.url.clone() for sent in http.ClientStubCtrl.requests()] == ["https://m.com/a/x", "https://b.com/y", "https://m.com/a/x"]
+    }
+    assert user.explain("https://a.com/x can't be downloaded").contains("https://m.com/a")
+    assert user.explain("no") == "no"
+}
+
+/// What `--select` picks: the paths, then the package for next time.
+priv fn picked(select: str, package: Option<str>, available: [str]) -> str {
+    try {
+        let selection = cli.Value.read<Selection>([select.clone()])?
+        let (paths, last) = selection.pick(package, available)?
+        "${std.text.join(paths, " ")} | ${last ?? ""}"
+    } catch {
+        Problem { message } => message,
+        cli.ValueError { expected, .. } => expected,
+    }
+}
+
+test "roulette picks from one package" {
+    let all: Vec<str> = ["a/1", "b/1", "a/2", "b/2", "b/3", "4"]
+    assert picked("2", .None, all) == "a/1 a/2 | a"
+    assert picked("5", .None, all) == "a/1 a/2 | a"
+    assert picked("1", .Some("b"), all) == "b/1 | b"
+    assert picked("5", .Some("gone"), all) == "a/1 a/2 | a"
+    assert picked("4!", .Some("b"), all) == "b/1 b/2 b/3 a/1 | a"
+    assert picked("99!", .None, all) == "a/1 a/2 b/1 b/2 b/3 4 | ."
+    assert picked(" b/3, a/1 ", .Some("x"), all) == "b/3 a/1 | x"
+    assert picked("a/1,b/3, a/1", .None, all) == "a/1 b/3 | "
+    assert picked("a/1,a/9", .None, all).contains("aren't available: a/9")
+    assert picked("0", .None, all).contains("above 0") && picked(",", .None, all).contains("a number")
+}
+
+test "each line answers one question" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("n\nwhat\ny\nname\n")
+        let input = std.io.StdinLineReader.new(std.io.Options {})
+        assert !(ask(mut input, "One?")?)
+        assert ask(mut input, "Two?")?
+        assert read_answer_line(mut input)? == "name"
+        assert (try read_answer_line(mut input)) is .Err(_)
+    }
+}
+
+test "a diff's parts have their file's name" {
+    let parts = diff_parts("diff --git a/a b.txt b/a b.txt\nindex 1..2\n+x\ndiff --git \"a/\\303\\251.java\" \"b/\\303\\251.java\"\n-y\n")
+    assert [part.0.clone() for part in parts] == ["a b.txt", "\u{e9}.java"]
+    assert parts[0].1 == "a/a b.txt b/a b.txt\nindex 1..2\n+x"
+    assert diff_parts("").len() == 0
+}
+
+test "Git's names" {
+    assert unquoted("b/a.java") == "b/a.java" && unquoted("\"") == "\""
+    assert unquoted("\"b/\\303\\251 \\\"\\\\\\t.java\"") == "b/\u{e9} \"\\\t.java"
+    // Not from Git, but it can be in a patch.
+    assert unquoted("\"\\1xx\"") == "1xx" && unquoted("\"\\\"") == "\\"
+}
+
+test "feature patches name the files they change" {
+    provide { std.sys.MemFs } {
+        write_file("patches/0001-x.patch", std.bytes.of_str("--- a/a.java\n+++ b/a.java\n--- \"a/\\303\\251.java\"\n+++ \"b/\\303\\251.java\"\n--- a/c.java\n+++ /dev/null\n"))?
+        let mc = Minecraft { patches: Patches { sources: "none", features: "patches" }, output: "" }
+        assert patched_files(mc)? == ["a.java", "\u{e9}.java"]
+    }
+}
+
+test "paths in a jar stay in the folder" {
+    for flavor in [std.path.PathFlavor.Posix, std.path.PathFlavor.Windows] {
+        for path in ["a.java", "a/b.java", "a/..b"] { assert stays_inside(flavor, path) }
+        for path in ["/a", "..", "../a", "a/../../b"] { assert !stays_inside(flavor, path) }
+    }
+    // Only Windows reads these as anything but a file's name.
+    for path in ["..\\a", "a\\..\\..\\b", "\\a", "C:\\a", "C:a", "a:b"] {
+        assert stays_inside(.Posix, path) && !stays_inside(.Windows, path)
+    }
+}
+
+test "the usual folders" {
+    let user = User {}
+    let cases: Vec<(Vec<(str, str)>, str, str, str)> = [
+        ([("HOME", "/me")], "/me/.cache", "/me/.config", "/me/.local/state"),
+        ([("HOME", "/me"), ("XDG_CACHE_HOME", "/c"), ("XDG_CONFIG_HOME", "/f"), ("XDG_STATE_HOME", "/s")], "/c", "/f", "/s"),
+        ([("HOME", "/me"), ("XDG_CACHE_HOME", ""), ("XDG_CONFIG_HOME", "f"), ("XDG_STATE_HOME", "./s")], "/me/.cache", "/me/.config", "/me/.local/state"),
+    ]
+    for (variables, cache, config, state) in cases {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from(variables)?) } {
+            assert Store.open(user)?.root == "$cache/papercut/v1"
+            assert user_config_path() == .Some("$config/papercut/config.json")
+            assert state_dir()? == "$state/papercut"
+        }
+    }
+}
+
+test "a fork can name a library its upstream has" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let pinned = LockedArtifact { name: "a:b:1:sources", url: "https://repo.maven.apache.org/maven2/a/b/1/b-1-sources.jar", sha256: "00" }
+        let lock = Lock { minecraft: LockedVersion { id: "", url: "", sha1: "" }, artifacts: [pinned.clone()] }
+        let pins = Pins { path: "papercut.lock", old: .Some(lock.clone()), theirs: .None, new: lock.clone() }
+        assert pins.artifact(Store { root: "/none" }, pinned.name)?.hash == "00"
+        assert pins.new == lock
+    }
+}
+
+test "roulette commands" {
+    let .Roulette(.Apply { target, select, reapply_patches, accept }) = parsed(["roulette", "apply", "paper-api", "--select", "3!", "--accept"])? else { assert false; return }
+    assert target == .Some("paper-api") && select == .Some(Selection.Count { most: 3, fill: true }) && accept && !reapply_patches
+    let .Roulette(.List { state, .. }) = parsed(["roulette", "list", "--state", "wip"])? else { assert false; return }
+    assert state == .Some(RouletteState.Wip)
+    for bad in ["roulette", "roulette apply --select 0", "roulette list --state x", "roulette finish a b"] {
+        assert (try parsed([word.clone() for word in bad.split(" ")])) is .Err(_)
+    }
+}
+
+test "every patch set has its own roulette list" {
+    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+        assert parse(PROJECT)?.roulettes().len() == 0
+        let mine = "https://r.example/api"
+        let paper = parse(PROJECT.replace("'name': 'y'", "'name': 'y', 'roulette': '$mine'"))?
+        assert paper.roulettes() == [Task.Sources] && paper.list_name(.Sources, "26.3") == "26.3"
+        let fork = parse(FORK.replace("'name': 'z'", "'name': 'z', 'roulette': '$mine'"))?
+        assert [fork.list_name(task, "26.3") for task in fork.roulettes()] == ["z-26.3", "z-y-api-26.3"]
+        assert result(PROJECT.replace("'name': 'y'", "'name': 'y', 'roulette': 'http://r.example'")).contains("https URL")
+        assert result(MINIMAL.replace("'name': 'x'", "'name': 'x', 'roulette': '$mine'")).contains("no roulette")
+    }
+    for bad in ["/etc/x", "a/../../x", "a\\x", "c:x", ""] { assert (try check_patch_path(bad)) is .Err(_) }
+    check_patch_path("net/minecraft/A.java.patch")?
+}
+
+test "a dev bundle can be read again" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let libraries = Libraries { compile: ["a:b:1"], runtime: ["a:b:1", "c:d:2-SNAPSHOT"] }
+        let info = Bundle { minecraft: "26.4.1", mache: "io.papermc:mache:26.4.1+build.1", libraries }
+        write_file("bundle.zip", pack_bundle(info, std.bytes.of_str("jar"), [compress("$BUNDLE_PATCHES/a/B.java.patch", std.bytes.of_str("patch"))?])?)?
+        unpack_bundle("bundle.zip", "out")?
+        let read = bundle_info("out")?
+        assert read.minecraft == info.minecraft && read.mache == info.mache && read.libraries.runtime == info.libraries.runtime
+        assert read_text("out/$BUNDLE_PAPERCLIP")? == "jar" && read_text("out/$BUNDLE_PATCHES/a/B.java.patch")? == "patch"
+    }
+}
+
+test "a program is replaced as a whole" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${std.r#test.TempDir.path(temp)}/in/program"
+        write_file(path, std.bytes.of_str("something longer"))?
+        replace_file(path, std.bytes.of_str("#!/bin/sh\necho hi\n"), 0o777)?
+        assert files_under(parent_of(path))? == ["program"]
+        assert std.os.windows() || run(command(path, []), "run it")? == "hi\n"
+    }
+}
+
+test "an upstream on another papercut" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_file("paper/$WRAPPER_PROPERTIES", std.bytes.of_str("# version=9\r\nversion=9.8.7\r\nrepository=https://a.com\r\n"))?
+        let folia = Uses { name: "folia", papercut: "9.8.7", allow_different: false }
+        folia.check("paper", "paper")?
+        folia.papercut = "9.8.6"
+        let .Err(e) = try folia.check("paper", "paper") else { assert false; return }
+        assert e.message.starts_with("folia uses papercut 9.8.6, but paper uses 9.8.7. Run `./papercutw wrapper 9.8.7`")
+        let .Err(missing) = try folia.check("paper", "none") else { assert false; return }
+        assert missing.message.contains("paper has no papercut/wrapper/papercut-wrapper.properties")
+        folia.allow_different = true
+        folia.check("paper", "paper")?
+    }
+}
+
+/// A repository with one commit of these files.
+priv fn repository_with(dir: str, files: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    make_dir(dir)?
+    new_repository(dir)?
+    for (file, text) in files { write_file("$dir/$file", std.bytes.of_str(text))? }
+    commit_all(dir, "base", ["-m", "base"])?
+}
+
+test "a Minecraft update merges patches of files with any name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let old = [(name.clone(), "1\n2\n3\n4\n5\n6\n7\n8\n") for name in ["a.java", "\u{e9}.java", "conflict.java", "removed.java", "z.java"]]
+        repository_with("$root/old", old)?
+        for (file, text) in old { write_file("$root/old/$file", std.bytes.of_str(text.replace("4\n", "4\npatched\n")))? }
+        commit_all("$root/old", "file", ["-m", "file"])?
+        rebuild_from_git("$root/old", "$root/patches")?
+        copy_files("$root/patches", "$root/old-patches", files_under("$root/patches")?)?
+        // The new version changes a line right next to it, which only a merge with the old file can tell apart.
+        let new = [(file.clone(), text.replace("2\n", "two\n")) for (file, text) in old if file != "removed.java"]
+        new[2].1 = "1\n2\n3\n4\nnew\n5\n6\n7\n8\n"
+        repository_with("$root/new", new)?
+        let c = Checkout { name: "x", dir: "$root/out", patches: "$root/patches", features: "", rejects: "$root/rejected", git_patches: false, personal: false }
+        c.apply_or_move(Base { repo: "$root/new", ref: "refs/heads/main", tags: false, key: "new" }, .Some(Before { repo: "$root/old", key: "old", patches: "$root/old-patches", features: "$root/none" }))?
+        assert files_under("$root/rejected")? == ["conflict.java.patch", "removed.java.patch"]
+        assert files_under("$root/patches")? == ["a.java.patch", "z.java.patch", "\u{e9}.java.patch"]
+        for file in ["a.java", "\u{e9}.java", "z.java"] { assert read_text("$root/out/$file")? == "1\ntwo\n3\n4\npatched\n5\n6\n7\n8\n" }
+        assert read_text("$root/out/conflict.java")? == new[2].1
+        assert git("$root/out", ["status", "--porcelain"])? == ""
+    }
+}
+
+test "feature patches before the first changed one stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        // Rebuilding stages the patches.
+        init(root, "main")?
+        repository_with("$root/base", [("a.java", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"), ("same.java", "x\n")])?
+        let c = Checkout { name: "x", dir: "$root/out", patches: "$root/patches", features: "$root/features", rejects: "$root/rejected", git_patches: false, filter: false, personal: false }
+        make_dir(c.features)?
+        let base = Base { repo: "$root/base", ref: "refs/heads/main", tags: true, key: "base" }
+        assert c.apply_files(base, .None, diffpatch.Options {}, true)? is .Applied && c.apply_features(base, .None, true)?
+        for (old, new) in [("1\n", "one\n"), ("5\n", "five\n"), ("9\n", "nine\n")] {
+            write_file("${c.dir}/a.java", std.bytes.of_str(read_text("${c.dir}/a.java")?.replace(old, new)))?
+            let _ = git(c.dir, ["commit", "-q", "-a", "-m", "Say $new"])?
+        }
+        c.rebuild_features()?
+        let made = feature_patches(c.features)?
+        let before = git(c.dir, ["rev-list", "--reverse", "file..HEAD"])?.lines()
+        assert made.len() == 3 && before.len() == 3
+
+        // The last one changes, and so does a file nobody saved.
+        write_file(made[2], std.bytes.of_str(read_text(made[2])?.replace("+nine", "+NINE")))?
+        write_file("${c.dir}/same.java", std.bytes.of_str("y\n"))?
+        assert c.apply_files(base, .None, diffpatch.Options {}, true)? is .Kept && c.apply_features(base, .None, false)?
+        let after = git(c.dir, ["rev-list", "--reverse", "file..HEAD"])?.lines()
+        assert after.len() == 3 && after[0] == before[0] && after[1] == before[1] && after[2] != before[2]
+        assert read_text("${c.dir}/a.java")? == "one\n2\n3\n4\nfive\n6\n7\n8\nNINE\n" && read_text("${c.dir}/same.java")? == "x\n"
+
+        // Without the second one, only the first is still right.
+        remove(made[1])?
+        assert c.apply_features(base, .None, false)?
+        let fewer = git(c.dir, ["rev-list", "--reverse", "file..HEAD"])?.lines()
+        assert fewer.len() == 2 && fewer[0] == before[0]
+        assert read_text("${c.dir}/a.java")? == "one\n2\n3\n4\n5\n6\n7\n8\nNINE\n"
+
+        // New file patches mean new commits for all of them.
+        write_file("${c.patches}/same.java.patch", std.bytes.of_str("--- a/same.java\n+++ b/same.java\n@@ -1,1 +_,1 @@\n-x\n+z\n"))?
+        assert c.apply_files(base, .None, diffpatch.Options {}, true)? is .Applied && c.apply_features(base, .None, true)?
+        let redone = git(c.dir, ["rev-list", "--reverse", "file..HEAD"])?.lines()
+        assert redone.len() == 2 && redone[0] != before[0]
+        assert read_text("${c.dir}/same.java")? == "z\n" && git(c.dir, ["status", "--porcelain"])? == ""
+        let _ = git(c.dir, ["fsck", "--strict"])?
+    }
+}
+
+test "a local upstream is read again when it changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        repository_with("$root/paper", [("a.txt", "one\n"), ("b.txt", "one\n")])?
+        let store = Store { root: "$root/store" }
+        let paper = Upstream { name: "paper", path: "$root/paper" }
+        let read = store.snapshot(paper)? ?? fail problem("no commit")
+        assert read.commit == git("$root/paper", ["rev-parse", "HEAD"])?.trim()
+        // All within a second and with the same size, so only the content says that they're different.
+        for text in ["two\n", "six\n", "ten\n"] {
+            write_file("$root/paper/a.txt", std.bytes.of_str(text))?
+            let commit = (store.snapshot(paper)? ?? fail problem("no commit")).commit
+            assert git(store.mirror(read)?, ["show", "$commit:a.txt"])? == text
+        }
+        write_file("$root/paper/a.txt", std.bytes.of_str("one\n"))?
+        remove("$root/paper/b.txt")?
+        let gone = store.snapshot(paper)? ?? fail problem("no commit")
+        assert git(store.mirror(read)?, ["ls-tree", "--name-only", gone.commit.clone()])? == "a.txt\n"
+        // A broken index only costs time.
+        write_file("${store.mirror(read)?}/papercut-index", std.bytes.of_str("broken"))?
+        assert (store.snapshot(paper)? ?? fail problem("no commit")).commit == gone.commit
+    }
+}
+
+test "the wrapper's properties come from the hashes in the repository" {
+    let release = "https://b.com/m/io/papermc/papercut/9.8.7/papercut-9.8.7"
+    let hash = sha256_hex(std.bytes.of_str("papercut"))
+    let routes = http.ClientStubConfig.empty().with_default_reply(.Ok { status: 404 })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(routes) } {
+        let .Err(missing) = try released(["mavenLocal", "https://a.com", "https://b.com/m/"], "9.8.7") else { assert false; return }
+        assert missing.message.contains("papercut-9.8.7-linux-x86_64.bin.sha256") && !missing.message.contains("mavenLocal")
+        for platform in PLATFORMS { http.ClientStubCtrl.on(.Get, .Url { url: "$release-$platform.bin.sha256" }, 200, "$hash\n") }
+        let (version, text) = released(["mavenLocal", "https://a.com", "https://b.com/m/"], "9.8.7")?
+        assert version == "9.8.7"
+        assert text.contains("\nversion=9.8.7\nrepository=https://b.com/m\nsha256.linux-x86_64=$hash\n")
+        assert text.ends_with("sha256.windows-x86_64=$hash\n")
+
+        let snapshot = "https://b.com/m/io/papermc/papercut/9.9-SNAPSHOT"
+        let metadata = "<metadata><snapshotVersions><snapshotVersion><classifier>linux-x86_64</classifier><extension>bin</extension><value>9.9-20261226.120000-3</value></snapshotVersion></snapshotVersions></metadata>"
+        http.ClientStubCtrl.on(.Get, .Url { url: "$snapshot/maven-metadata.xml" }, 200, metadata)
+        for platform in PLATFORMS { http.ClientStubCtrl.on(.Get, .Url { url: "$snapshot/papercut-9.9-20261226.120000-3-$platform.bin.sha256" }, 200, hash) }
+        let (build, newest) = released(["https://a.com", "https://b.com/m"], "9.9-SNAPSHOT")?
+        assert build == "9.9-20261226.120000-3" && newest.contains("\nversion=9.9-20261226.120000-3\nrepository=https://b.com/m\n")
+        // A fork pins the build its upstream has
+        assert released(["https://b.com/m"], build)?.1 == newest
+    }
+}
+
+test "an old commit of mache has another folder" {
+    provide { std.sys.MemFs } {
+        for path in ["new/versions/26.4.1", "two/versions/1", "two/versions/2", "root"] { write_file("$path/$CONFIG", [])? }
+        assert folder_before("new", "versions/26.4.1/", "c")? == "new/versions/26.4.1"
+        assert folder_before("new", "versions/27.1/", "c")? == "new/versions/26.4.1"
+        assert folder_before("root", "", "c")? == "root"
+        assert (try folder_before("two", "versions/3/", "c")) is .Err(_)
+    }
+}

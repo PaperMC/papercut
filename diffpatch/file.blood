@@ -1,0 +1,58 @@
+namespace diffpatch
+
+/// One patched file.
+pub struct Patched {
+    /// The patch makes a new file, so `old` was expected to be missing.
+    pub creates: bool
+    /// The patch deletes the file.
+    pub deletes: bool
+    pub text: std.bytes.Bytes
+    pub outcomes: Vec<Outcome>
+    /// The hunks that didn't fit, in the format of a `.rej` file.
+    pub rejects: Option<std.bytes.Bytes>
+}
+
+/// Applies the patch text `patch` to the file text `old`.
+pub fn patch_text(old: str, patch: str, options: Options) -> Patched fails { BadPatch } {
+    let book = Book.new()
+    let parsed = Patch.parse(mut book, patch)?
+    let lines = book.read(old)
+    let applied = parsed.apply(book, move lines, options)
+    Patched {
+        creates: parsed.creates(),
+        deletes: parsed.deletes(),
+        text: book.write(applied.lines, parsed.final_newline),
+        rejects: if applied.is_clean() { .None } else { .Some(parsed.rejects(book, applied.outcomes)) },
+        outcomes: move applied.outcomes,
+    }
+}
+
+/// The patch that turns `old` into `new`, or nothing when they have the same lines. A missing side
+/// means the patch creates or deletes the file.
+pub fn diff_text(path: str, old: Option<str>, new: Option<str>, context: u64, header: Header) -> Option<std.bytes.Bytes> {
+    if old == new { return .None }
+    let book = Book.new()
+    let a = if old is .Some(text) { book.read(text) } else { [] }
+    let b = if new is .Some(text) { book.read(text) } else { [] }
+    let hunks = diff(a, b, context)
+    if hunks.is_empty() { return .None }
+    let patch = Patch {
+        old_path: .Some(if old is .Some(_) { "a/$path" } else { "/dev/null" }),
+        new_path: .Some(if new is .Some(_) { "b/$path" } else { "/dev/null" }),
+        hunks: move hunks,
+    }
+    .Some(patch.render(book, header))
+}
+
+/// The rejected hunks of a patch, with full headers since the hunks around them are gone.
+pub fn Patch.rejects(p: Patch, book: Book, outcomes: [Outcome]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..p.hunks.len() {
+        if !(outcomes[i] is .Rejected) { continue }
+        if out.len() > 0 { out.push_str(" \n") }
+        out.push_str("++++ REJECTED HUNK: ${i + 1}\n${p.hunks[i].header(.Full)}\n")
+        p.hunks[i].render_lines(book, mut out)
+        out.push_str("++++ END HUNK\n")
+    }
+    out
+}

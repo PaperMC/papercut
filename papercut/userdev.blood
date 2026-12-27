@@ -1,0 +1,90 @@
+namespace papercut
+
+/// The files the Gradle plugin passes in. Gradle resolves them, so its repositories, mirrors, offline mode
+/// and dependency verification apply. mache and its tools are only for sources.
+@derive(cli.Command)
+pub struct DevFiles {
+    @cli.Command(value_name: "ZIP", help: "The dev bundle")
+    pub bundle: str
+    @cli.Command(value_name: "HOME", help: "The JDK to run the tools with")
+    pub java: str
+    @cli.Command(value_name: "ZIP", require: "codebook constants decompiler", help: "Also make the sources, with this mache")
+    pub mache: Option<str>
+    @cli.Command(value_name: "JAR", require: "mache constants decompiler", help: "Codebook, for the sources")
+    pub codebook: Option<str>
+    @cli.Command(value_name: "ZIP", require: "mache codebook decompiler", help: "The unpick definitions, for the sources")
+    pub constants: Option<str>
+    @cli.Command(value_name: "JAR", require: "mache codebook constants", help: "The decompiler, for the sources")
+    pub decompiler: Option<str>
+}
+
+/// Makes the server jar that plugins compile against, and returns its path in the store. With mache and
+/// its tools, the jar also has the sources.
+priv fn dev_server(store: Store, move files: DevFiles) -> str needs { Machine } fails { Problem } {
+    let bundle_zip = files.bundle.clone()
+    let hash = hash_file(bundle_zip)?
+    let unpacked = store.step("bundle", ["1", hash.clone()]) { dir => unpack_bundle(bundle_zip, dir)? }?
+    let bundle = bundle_info(unpacked.dir)?
+    let .Some(java) = java_at(files.java) else { fail problem("${files.java} isn't a JDK") }
+
+    // A plugin has no papercut.lock, so the Minecraft version is pinned in the store.
+    let lock = store.lock("bundle-$hash")?
+    defer std.sys.Fs.close_quiet(move lock)
+    let pins = Pins.open("${store.root}/bundles/$hash.lock")?
+    pins.version(VERSION_MANIFEST, bundle.minecraft)?
+    let _ = pins.write()?
+    mark_used(pins.path)
+
+    let paperclip = "${unpacked.dir}/$BUNDLE_PAPERCLIP"
+    let classes = store.step("paperclip", ["1", hash_file(paperclip)?, pins.new.minecraft.sha1.clone()]) { dir =>
+        let mojang = store.fetch([version_info(store, pins.new.minecraft)?.downloads.server.remote()])?
+        say("Applying the Paperclip patch")
+        run_paperclip(java, paperclip, mojang[0], bundle.minecraft, dir)?
+    }?
+    let (.Some(mache_zip), .Some(codebook), .Some(constants), .Some(decompiler)) = (files.mache, files.codebook, files.constants, files.decompiler) else {
+        return "${classes.dir}/server.jar"
+    }
+
+    let mache = Mache.open(unpack_mache(store, local_file(mache_zip)?)?.dir)?
+    let recipe = Recipe {
+        side: "server",
+        codebook: local_file(codebook)?, codebook_args: mache.codebook_args.clone(),
+        constants: local_file(constants)?,
+        decompiler: local_file(decompiler)?, decompiler_args: mache.decompiler_args.clone(),
+        compile_libraries: [], patches: mache.patches.clone(), key: folder_hash(mache.patches)?,
+    }
+    let game = vanilla(store, pins.new.minecraft, recipe.side)?
+    let vanilla_sources = mache_sources(store, recipe, game, java)?
+    let done = store.step("dev-server", ["1", unpacked.key.clone(), classes.key.clone(), vanilla_sources.key.clone()]) { dir =>
+        say("Applying the dev bundle's patches")
+        let work = "$dir/java"
+        copy_files("${vanilla_sources.dir}/java", work, files_under("${vanilla_sources.dir}/java")?)?
+        let patches = "${unpacked.dir}/$BUNDLE_PATCHES"
+        let result = apply_patches(patches, work, "", diffpatch.Options { mode: .Exact })?
+        if result.rejected > 0 { fail problem("${result.rejected} hunks of the dev bundle's patches didn't fit") }
+        let new_files = [file.clone() for file in files_under(patches)? if !file.ends_with(".patch")]
+        copy_files(patches, work, new_files)?
+        // This keeps the jar's compressed entries, so only the sources have to be compressed.
+        let jar = open_jar("${classes.dir}/server.jar")?
+        add_files(mut jar, work, files_under(work)?)?
+        put_file("$dir/server.jar", jar.to_bytes())?
+        remove(work)?
+    }?
+    "${done.dir}/server.jar"
+}
+
+/// Runs the bundle's Paperclip, and moves the patched jar to `server.jar` in `dir`.
+priv fn run_paperclip(java: Java, paperclip: str, mojang: str, version: str, dir: str) needs { Machine } fails { Problem } {
+    let work = "$dir/work"
+    // Paperclip doesn't download Mojang's jar if it's already here.
+    make_dir("$work/cache")?
+    copy_file(mojang, "$work/cache/mojang_$version.jar")?
+    let patcher = command(java.program, ["-Dpaperclip.patchonly=true", "-jar", absolute(paperclip)?])
+    patcher.cwd = work.clone()
+    let _ = run(patcher, "run Paperclip")?
+
+    let versions = bundled(open_jar(paperclip)?, VERSIONS)?
+    if versions.len() != 1 { fail problem("the bundle's Paperclip should hold one version, not ${versions.len()}") }
+    move_to("$work/versions/${versions[0]}", "$dir/server.jar")?
+    remove(work)?
+}

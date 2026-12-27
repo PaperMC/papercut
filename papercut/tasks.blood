@@ -1,0 +1,93 @@
+namespace papercut
+
+/// One step of applying or rebuilding. Targets on the command line only choose which tasks run, and never
+/// change what a task does.
+@derive(Copy, Eq)
+pub enum Task {
+    SingleFiles,
+    Resources,
+    Sources,
+    Features,
+    /// The number is an index in `upstreamDirs`.
+    DirFiles(u64),
+    DirFeatures(u64),
+}
+
+/// Every task the project has, in the order they run. Build files come first, so Gradle can load
+/// the project even if a patch fails later.
+priv fn all_tasks(config: Config) -> Vec<Task> {
+    let out: Vec<Task> = []
+    let patches = config.minecraft.patches
+    if config.upstream_files.len() > 0 { out.push(.SingleFiles) }
+    if patches.resources != "" { out.push(.Resources) }
+    out.push(.Sources)
+    if patches.features != "" { out.push(.Features) }
+    for i in 0..config.upstream_dirs.len() {
+        out.push(.DirFiles(i))
+        if config.upstream_dirs[i].patches.features != "" { out.push(.DirFeatures(i)) }
+    }
+    out
+}
+
+/// The tasks a target stands for: `minecraft`, a folder, or one kind of patches in either.
+priv fn target_tasks(config: Config, target: str) -> Vec<Task> fails { Problem } {
+    let wanted: Vec<Task> = match target {
+        "minecraft" => [.Resources, .Sources, .Features],
+        "files" | "minecraft:files" => [.Resources, .Sources],
+        "sources" | "minecraft:sources" => [.Sources],
+        "resources" | "minecraft:resources" => [.Resources],
+        "features" | "minecraft:features" => [.Features],
+        "single-files" => [.SingleFiles],
+        _ => [],
+    }
+    for i in 0..config.upstream_dirs.len() {
+        let name = config.upstream_dirs[i].output
+        if target == name || target == "$name:files" { wanted.push(.DirFiles(i)) }
+        if target == name || target == "$name:features" { wanted.push(.DirFeatures(i)) }
+    }
+    let all = all_tasks(config)
+    let out = [task for task in wanted if all.contains(task)]
+    if out.len() == 0 { fail problem("${config.name} has no $target. It has ${std.text.join(target_names(config), ", ")}") }
+    out
+}
+
+priv fn target_names(config: Config) -> Vec<str> { [config.name_of(task) for task in all_tasks(config)] }
+
+pub fn Config.name_of(config: Config, task: Task) -> str {
+    match task {
+        .SingleFiles => "single-files",
+        .Resources => "minecraft:resources",
+        .Sources => "minecraft:sources",
+        .Features => "minecraft:features",
+        .DirFiles(i) => "${config.upstream_dirs[i].output}:files",
+        .DirFeatures(i) => "${config.upstream_dirs[i].output}:features",
+    }
+}
+
+/// The tasks for some targets, or all tasks if there are no targets. A feature patch task includes the
+/// tasks for the file patches below it.
+priv fn plan(config: Config, targets: [str]) -> Vec<Task> fails { Problem } {
+    let all = all_tasks(config)
+    if targets.len() == 0 { return all }
+    let wanted: Vec<Task> = []
+    for target in targets {
+        for task in target_tasks(config, target)? {
+            wanted.push(task)
+            match task {
+                .Features => { wanted.push(.Resources); wanted.push(.Sources) },
+                .DirFeatures(i) => { wanted.push(.DirFiles(i)) },
+                _ => {},
+            }
+        }
+    }
+    [task for task in all if wanted.contains(task)]
+}
+
+/// The file patch tasks of some targets, for commands that only work on those.
+priv fn file_plan(config: Config, targets: [str], command: str, allowed: (Task) -> bool) -> Vec<Task> fails { Problem } {
+    for target in targets {
+        // A target can include tasks the command skips, but at least one has to be allowed.
+        if !target_tasks(config, target)?.any(allowed) { fail problem("$command doesn't work on $target") }
+    }
+    [task for task in plan(config, targets)? if allowed(task)]
+}

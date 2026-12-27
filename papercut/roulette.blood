@@ -1,0 +1,372 @@
+namespace papercut
+
+/// Patches that wait to be updated, shared between everyone who works on an update. The server
+/// knows who has which one.
+pub struct Roulette {
+    /// What the patches go on. They wait in its rejected folder.
+    checkout: Checkout
+    url: str
+    /// The name of the patch set's list on the server, which calls it a Minecraft version.
+    name: str
+    login: Login
+    /// What to add to commands in messages, if the project has more than one patch set.
+    target: str
+    /// Remembers the picked patches, for this patch set and Minecraft version.
+    file: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RoulettePatch { path: str, status: str, responsible_user: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RoulettePaths { paths: Vec<str>, minecraft_version: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RoulettePath { path: str, minecraft_version: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RouletteVersion { minecraft_version: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Picks {
+    /// Patches the person said no to
+    pub skip: Vec<str> = []
+    /// The last package patches came from. The next ones come from there too.
+    pub suggested_package: Option<str> = .None
+    pub current_patches: Vec<str> = []
+}
+
+@derive(cli.Value, Copy, Eq)
+pub enum RouletteState { Available, Wip, Done }
+
+@derive(Eq, Show)
+pub enum Selection {
+    /// Up to this many from one package, or `fill` up from other packages.
+    Count { most: u64, fill: bool }
+    Paths(Vec<str>)
+}
+
+impl cli.Value for Selection {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = texts[texts.len() - 1].trim()
+        let digits = without_end(text, "!")
+        let number: Option<u64> = try std.num.parse_u64(digits)
+        if number is .Some(most) {
+            if most == 0 { fail cli.ValueError { text, expected: "a number above 0, or paths" } }
+            return .Count { most, fill: text != digits }
+        }
+        let paths: Vec<str> = []
+        for part in text.split(",") {
+            let path = part.trim()
+            if path != "" && !paths.contains(path) { paths.push(path) }
+        }
+        if paths.len() == 0 { fail cli.ValueError { text, expected: "a number, or paths" } }
+        .Paths(paths)
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// Picks from what's available, and says which package came last.
+pub fn Selection.pick(selection: Selection, package: Option<str>, available: [str]) -> (Vec<str>, Option<str>) fails { Problem } {
+    match selection {
+        .Paths(paths) => {
+            let missing = [path.clone() for path in paths if !available.any({ one => one == path })]
+            if missing.len() > 0 { fail problem("these patches aren't available: ${std.text.join(missing, ", ")}") }
+            (paths.clone(), package.clone())
+        },
+        .Count { most, fill } => {
+            let picked: Vec<str> = []
+            let from = package.clone()
+            while picked.len() < most {
+                let rest = [path.clone() for path in available if !picked.contains(path)]
+                if rest.len() == 0 { break }
+                let here = [path.clone() for path in rest if from is .Some(name) && parent_of(path) == name]
+                if here.len() == 0 {
+                    // Nothing left in that package, so on to a new one.
+                    if picked.len() > 0 && !fill { break }
+                    from = .Some(parent_of(rest[0]))
+                    continue
+                }
+                for path in here { if picked.len() < most { picked.push(path.clone()) } }
+                if !fill { break }
+            }
+            (picked, from)
+        },
+    }
+}
+
+priv fn run_roulette(move command: RouletteCommand, user: User) -> u8 needs { Machine } fails { Problem } {
+    let target = command.target()
+    let request = Request.new(if target is .Some(name) { [name.clone()] } else { [] }, DownloadArgs { refresh_dependencies: false }, user, diffpatch.Options {})
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let roulette = open_roulette(request)?
+    match move command {
+        .List { state, user: name, path, .. } => roulette.list(state, name ?? "", path ?? "")?,
+        .Apply { select, reapply_patches, accept, .. } => {
+            if reapply_patches { roulette.reapply()? } else { roulette.pick(select ?? Selection.Count { most: 5, fill: false }, accept)? }
+        },
+        .Cancel { patch, force, .. } => roulette.cancel(patch, force)?,
+        .Finish { .. } => roulette.finish()?,
+        .Push { .. } => roulette.push()?,
+        .Clear { .. } => roulette.clear()?,
+    }
+    0
+}
+
+/// The roulette of the target, or the only one the project has.
+priv fn open_roulette(request: Request) -> Roulette needs { Machine } fails { Problem } {
+    let config = request.config()?
+    let all = config.roulettes()
+    if all.len() == 0 { fail problem("$CONFIG sets no roulette") }
+    let wanted = if request.targets.len() == 0 { all.clone() } else {
+        let tasks = target_tasks(config, request.targets[0])?
+        [task for task in all if tasks.contains(task)]
+    }
+    if wanted.len() == 0 { fail problem("there's no roulette for ${request.targets[0]}, only for ${std.text.join([config.name_of(task) for task in all], ", ")}") }
+    if wanted.len() > 1 { fail problem("the project has more than one patch set, so name one of ${std.text.join([config.name_of(task) for task in wanted], ", ")}") }
+    let minecraft = open_own(config, request)?.chain[0].pins.new.minecraft.id.clone()
+    let folder: Option<str> = if wanted[0] is .DirFiles(i) { .Some(config.upstream_dirs[i].output.clone()) } else { .None }
+    Roulette {
+        checkout: config.checkout(wanted[0]), url: without_end(config.roulette, "/"), name: config.list_name(wanted[0], minecraft),
+        login: open_login(config.roulette)?, target: if all.len() > 1 { " ${folder ?? "sources"}" } else { "" }, file: "$LOCAL_FILES/roulette/$minecraft/${folder ?? "minecraft"}.json",
+    }
+}
+
+/// Every patch set has its own list. Forks put their name in front, so a server can be shared with
+/// the upstream and other forks.
+pub fn Config.list_name(config: Config, task: Task, minecraft: str) -> str {
+    if config.upstream is .None { return minecraft.clone() }
+    if task is .DirFiles(i) { "${config.name}-${config.upstream_dirs[i].output}-$minecraft" } else { "${config.name}-$minecraft" }
+}
+
+/// The patch sets that can be shared. `apply-or-move` works on the same ones.
+pub fn Config.roulettes(config: Config) -> Vec<Task> {
+    let out: Vec<Task> = []
+    if config.roulette == "" { return out }
+    out.push(.Sources)
+    for i in 0..config.upstream_dirs.len() { out.push(.DirFiles(i)) }
+    out
+}
+
+priv fn Roulette.list(r: Roulette, state: Option<RouletteState>, user: str, path: str) needs { Machine } fails { Problem } {
+    let patches: Vec<RoulettePatch> = r.get("/patches")?
+    print_line("| Status    | User                 | Path")?
+    let count: u64 = 0
+    for patch in patches {
+        let who = patch.responsible_user ?? ""
+        if state is .Some(wanted) && !((try RouletteState.parse(std.text.lower(patch.status))) == .Ok(wanted)) { continue }
+        if !contains_text(who, user) || !contains_text(patch.path, path) { continue }
+        let line = "| "
+        std.text.push_pad_end(mut line, patch.status, 9, std.text.Char(32))
+        line.push(" | ")
+        std.text.push_pad_end(mut line, who, 20, std.text.Char(32))
+        print_line("$line | ${patch.path}")?
+        count += 1
+    }
+    print_line("${count_patches(count)} found")?
+}
+
+/// Whether it's in there, in upper or lower case.
+priv fn contains_text(text: str, part: str) -> bool { std.text.lower(text).contains(std.text.lower(part)) }
+
+/// Picks patches, reserves them on the server and applies them.
+priv fn Roulette.pick(r: Roulette, selection: Selection, accept: bool) needs { Machine } fails { Problem } {
+    r.check_clean()?
+    let picks = r.load()?
+    if picks.current_patches.len() > 0 { fail problem("you already have ${std.text.join(picks.current_patches, ", ")}. Finish or cancel them first") }
+    let tries: u64 = 5
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let all: Vec<str> = r.get("/patches/available")?
+        if all.len() == 0 { fail problem("no patches are available") }
+        let available = [path.clone() for path in all if !picks.skip.contains(path)]
+        if available.len() == 0 {
+            say("Only skipped patches remain")
+            available = all.clone()
+        }
+        shuffle(mut available)?
+        let (patches, package) = selection.pick(picks.suggested_package, available)?
+        for patch in patches { check_patch_path(patch)? }
+        picks.suggested_package = package
+        say("Picked ${patches.len()}:")
+        for patch in patches { say("  $patch") }
+        if !accept && !ask(mut input, "Work on these?")? {
+            for patch in patches { if !picks.skip.contains(patch) { picks.skip.push(patch.clone()) } }
+            r.save(picks)?
+            continue
+        }
+        // Someone else can have taken one meanwhile.
+        r.post("/patches/start", RoulettePaths { paths: patches.clone(), minecraft_version: r.name.clone() }) catch {
+            Problem { message } => {
+                tries -= 1
+                if tries == 0 { fail problem("the patches couldn't be started: $message") }
+                say("The patches couldn't be started, so papercut tries again: $message")
+                continue
+            },
+        }
+        picks.current_patches = patches
+        r.save(picks)?
+        return r.apply(picks.current_patches)?
+    }
+}
+
+priv fn Roulette.reapply(r: Roulette) needs { Machine } fails { Problem } {
+    r.check_clean()?
+    r.apply(r.load()?.current_patches)?
+}
+
+priv fn Roulette.check_clean(r: Roulette) needs { Machine } fails { Problem } {
+    let dir = r.checkout.dir
+    check_sources(dir, "apply-or-move")?
+    let changes = git(dir, ["status", "--porcelain"])?
+    if changes != "" { fail problem("$dir has changes. Finish the last patches, or commit them:\n${without_end(changes, "\n")}") }
+}
+
+/// Applies them with 3-way merges. Conflicts stay in the files, to be worked through.
+priv fn Roulette.apply(r: Roulette, patches: [str]) needs { Machine } fails { Problem } {
+    for patch in patches {
+        let command = r.checkout.command(["-c", "rerere.enabled=false", "apply", "--3way", absolute("${r.checkout.rejects}/$patch")?])
+        let out = start_and_wait(command)?
+        // Git ends with 1 for conflicts, which are expected.
+        let bad = !(out.status is .Code(code) && code <= 1) || out.stderr.lines().any({ line => line.trim() != "" && !line.starts_with("Applied patch") && !line.starts_with("U ") })
+        if bad {
+            say("===============================================\n${without_end(out.stderr, "\n")}\n===============================================")
+            say("Something may have gone wrong with $patch. Check the messages above, and the state of ${r.checkout.dir}")
+        } else { say(without_end(out.stderr, "\n")) }
+    }
+    say("Work through the patches, then fix up, rebuild and run `./papercutw roulette finish${r.target}`. To give them back, run `./papercutw roulette cancel${r.target}`")
+}
+
+priv fn Roulette.cancel(r: Roulette, patch: Option<str>, force: bool) needs { Machine } fails { Problem } {
+    let picks = r.load()?
+    let cancelled: Vec<str> = if patch is .Some(one) { [one.clone()] } else { picks.current_patches.clone() }
+    if cancelled.len() == 0 { fail problem("you have no patches") }
+    for one in cancelled {
+        if !force && !picks.current_patches.contains(one) { fail problem("you don't have $one. Use --force to cancel it anyway") }
+        r.end_patch(mut picks, "cancel", one)?
+        say("Cancelled $one")
+    }
+}
+
+/// Tells the server they're done, and removes the old patches.
+priv fn Roulette.finish(r: Roulette) needs { Machine } fails { Problem } {
+    let picks = r.load()?
+    if picks.current_patches.len() == 0 { fail problem("you have no patches") }
+    for one in picks.current_patches.clone() {
+        r.end_patch(mut picks, "complete", one)?
+        remove("${r.checkout.rejects}/$one")?
+        say("Finished $one")
+    }
+}
+
+/// Saved after each one, so if the server stops answering, the rest is still there.
+priv fn Roulette.end_patch(r: Roulette, mut picks: Picks, action: str, patch: str) needs { Machine } fails { Problem } {
+    r.post("/patches/$action", RoulettePath { path: patch.clone(), minecraft_version: r.name.clone() })?
+    picks.current_patches = [one.clone() for one in picks.current_patches if one != patch]
+    r.save(picks)?
+}
+
+/// Puts all rejected patches on the server.
+priv fn Roulette.push(r: Roulette) needs { Machine } fails { Problem } {
+    let rejects = r.checkout.rejects
+    let paths = if exists(rejects) { [file.clone() for file in files_under(rejects)? if file.ends_with(".patch")] } else { [] }
+    if paths.len() == 0 { fail problem("there are no patches in $rejects") }
+    let count = paths.len()
+    let there: Vec<RoulettePatch> = r.get("/patches")?
+    if there.len() > 0 { fail problem("${r.name} already has ${count_patches(there.len())} on ${r.url}. Run `./papercutw roulette clear${r.target}` first to replace them") }
+    say("This puts ${count_patches(count)} on ${r.url} as ${r.name}, for everyone")
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    if !ask(mut input, "Push them?")? { fail problem("nothing was pushed") }
+    r.post("/patches/init", RoulettePaths { paths, minecraft_version: r.name.clone() })?
+    say("Pushed ${count_patches(count)} as ${r.name}")
+}
+
+/// There's no way back, so it takes the name of the list and not just a y.
+priv fn Roulette.clear(r: Roulette) needs { Machine } fails { Problem } {
+    let there: Vec<RoulettePatch> = r.get("/patches")?
+    if there.len() == 0 { fail problem("${r.name} has no patches on ${r.url}") }
+    let done: u64 = 0
+    let working: u64 = 0
+    for patch in there {
+        let state = std.text.lower(patch.status)
+        if state == "done" { done += 1 }
+        if state == "wip" { working += 1 }
+    }
+    say("This removes ${r.name} from ${r.url}, for everyone, and can't be undone")
+    say("It has ${count_patches(there.len())}: $done done, $working being worked on")
+    say("Type ${r.name} to clear it")
+    let input = std.io.StdinLineReader.new(std.io.Options {})
+    if read_answer_line(mut input)? != r.name { fail problem("nothing was cleared") }
+    r.post("/patches/clear", RouletteVersion { minecraft_version: r.name.clone() })?
+    say("Cleared ${r.name}")
+}
+
+priv fn Roulette.load(r: Roulette) -> Picks needs { std.sys.Fs } fails { Problem } {
+    if !exists(r.file) { return Picks {} }
+    let text = read_text(r.file)?
+    std.json.decode<Picks>(text) catch { e => fail problem("${r.file}: ${e.format()}") }
+}
+
+priv fn Roulette.save(r: Roulette, picks: Picks) needs { std.sys.Fs } fails { Problem } {
+    write_local(r.file, std.json.encode(picks))?
+}
+
+priv fn Roulette.get<T: std.Json>(r: Roulette, path: str) -> T needs { Machine } fails { Problem } {
+    let url = ""
+    std.url.push_with_query(mut url, "${r.url}$path", "minecraftVersion", r.name)
+    read_answer(r.send(http.ClientRequest.get(url))?)?
+}
+
+priv fn Roulette.post<T: std.Json>(r: Roulette, path: str, body: T) needs { Machine } fails { Problem } {
+    let _ = accepted_text(r.send(http.ClientRequest.post("${r.url}$path").with_json(body))?)?
+}
+
+/// Sends it with the login, and logs in again once if the server doesn't accept it.
+priv fn Roulette.send(r: Roulette, request: http.ClientRequest) -> http.ClientResponse needs { Machine } fails { Problem } {
+    let token = r.login.token("")?
+    let answer = send_with(request, token)?
+    if answer.status == 401 { answer = send_with(request, r.login.token(token)?)? }
+    answer
+}
+
+priv fn send_with(request: http.ClientRequest, token: str) -> http.ClientResponse needs { http.Client } fails { Problem } {
+    send_once(request.clone().with_bearer(token) catch { _ => fail problem("the login has a token that can't be sent") })?
+}
+
+/// The server's paths are used for files, so they have to stay in the folder.
+priv fn check_patch_path(path: str) fails { Problem } {
+    if path == "" || !stays_inside(.Windows, path) { fail problem("the server has a patch with a bad path: $path") }
+}
+
+priv fn shuffle(mut items: Vec<str>) needs { std.sys.Random } fails { Problem } {
+    let rng = std.rand.seeded(std.bytes.load_u64_be(random_bytes(8)?, 0))
+    rng.shuffle(mut items)
+}
+
+/// Asks until the answer is y or n.
+priv fn ask(mut input: std.io.StdinLineReader, question: str) -> bool needs { std.sys.Stdio } fails { Problem } {
+    loop {
+        say("$question (y/n)")
+        match read_answer_line(mut input)? { "y" => return true, "n" => return false, _ => {} }
+    }
+}
+
+/// One line of the input. A command that asks more than once keeps its reader, because that can hold lines for later.
+priv fn read_answer_line(mut input: std.io.StdinLineReader) -> str needs { std.sys.Stdio } fails { Problem } {
+    let line = input.next_line() catch {
+        Malformed { .. } => .Some(""),
+        std.io.TooLong { .. } => fail problem("the answer is too long"),
+        std.sys.IoError { kind, .. } => fail problem("can't read the answer: ${std.text.show(kind)}"),
+    }
+    let .Some(answer) = line else { fail problem("nobody answered, so nothing was done") }
+    answer.trim()
+}
+
+priv fn count_patches(count: u64) -> str { if count == 1 { "1 patch" } else { "$count patches" } }

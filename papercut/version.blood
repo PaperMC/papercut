@@ -1,0 +1,36 @@
+namespace papercut
+
+/// The release this is. `publish/` reads it from here too.
+priv const VERSION: str = "0.1.0"
+
+/// The commit a snapshot was built from. The build workflow fills it in, and it stays empty in Git.
+priv const COMMIT: str = ""
+
+/// The version that people and Gradle see. Every build of a snapshot has another one.
+priv fn full_version() -> str { if COMMIT == "" { VERSION } else { "$VERSION ($COMMIT)" } }
+
+/// Where papercut is published. What `papercut wrapper` uses in a folder without a config.
+priv const PAPER_REPOSITORY: str = "https://repo.papermc.io/repository/maven-public"
+
+/// Which papercut the scripts of a project run.
+priv const WRAPPER_PROPERTIES: str = "papercut/wrapper/papercut-wrapper.properties"
+
+priv fn version_in(name: str, folder: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let path = "$folder/$WRAPPER_PROPERTIES"
+    if !exists(path) { fail problem("$name has no $WRAPPER_PROPERTIES. `papercut wrapper` makes it") }
+    for line in read_text(path)?.lines() { if (try std.text.strip_prefix(line, "version=")) is .Ok(version) { return version.trim() } }
+    fail problem("$name's $WRAPPER_PROPERTIES has no version")
+}
+
+/// The papercut a project uses, for comparing it with its upstreams'.
+pub struct Uses { name: str, papercut: str, allow_different: bool }
+
+/// A project and its upstreams have to use the same papercut, because another one could read or patch them differently.
+/// It's about what they say they use, not about the papercut that's running, which can be a local build.
+pub fn Uses.check(ours: Uses, upstream: str, folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let theirs = version_in(upstream, folder)?
+    if theirs == ours.papercut { return }
+    let difference = "${ours.name} uses papercut ${ours.papercut}, but $upstream uses $theirs"
+    if !ours.allow_different { fail problem("$difference. Run `./papercutw wrapper $theirs`, or set allowDifferentPapercut in upstream, which is unsupported") }
+    say("$difference. That's unsupported")
+}

@@ -1,0 +1,75 @@
+namespace papercut
+
+/// A published mache has this file instead of a `papercut.json`.
+priv const PUBLISHED_MACHE: str = "mache.json"
+
+/// The version of the published file's format. Raise it together with `BUNDLE_VERSION`, because every
+/// dev bundle depends on a mache.
+priv const MACHE_VERSION: i64 = 1
+
+/// How mache turns a Minecraft version into source. This is also the published file.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Mache {
+    data_version: i64
+    minecraft: str
+    manifest_url: str
+    codebook: str
+    codebook_args: Vec<str>
+    constants: str
+    decompiler: str
+    decompiler_args: Vec<str>
+    dependencies: Dependencies
+    /// Patches that make the decompiled source compile.
+    patches: str
+}
+
+/// Read before the rest of the file, because its format depends on this.
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct MacheFormat { data_version: i64 = 0 }
+
+pub fn Mache.of(mc: Minecraft) -> Mache {
+    Mache {
+        data_version: MACHE_VERSION, minecraft: mc.version.clone(), manifest_url: mc.manifest_url.clone(),
+        codebook: mc.codebook.clone(), codebook_args: mc.codebook_args.clone(), constants: mc.constants.clone(),
+        decompiler: mc.decompiler.clone(), decompiler_args: mc.decompiler_args.clone(),
+        dependencies: mc.dependencies.clone(), patches: mc.patches.sources.clone(),
+    }
+}
+
+/// Reads mache from a folder, which is either an unpacked published one or mache's own repository.
+pub fn Mache.open(folder: str) -> Mache needs { std.sys.Fs } fails { Problem } {
+    let published = "$folder/$PUBLISHED_MACHE"
+    let mache = if exists(published) { Mache.parse(published, read_text(published)?)? } else {
+        let path = "$folder/$CONFIG"
+        if !exists(path) { fail problem("there's no mache in $folder") }
+        let config = read_config(path, read_text(path)?)?
+        if !is_mache(config) { fail problem("$path isn't mache's") }
+        Mache.of(config.minecraft)
+    }
+    mache.patches = under(folder, mache.patches)
+    mache
+}
+
+pub fn Mache.parse(path: str, text: str) -> Mache fails { Problem } {
+    let format = std.json.decode<MacheFormat>(text) catch { e => fail problem("$path: ${e.format()}") }
+    if format.data_version != MACHE_VERSION { fail problem("$path has data version ${format.data_version}, and this papercut only reads version $MACHE_VERSION") }
+    std.json.decode<Mache>(text) catch { e => fail problem("$path: ${e.format()}") }
+}
+
+priv fn unpack_mache(store: Store, mache: Remote) -> Step needs { Machine } fails { Problem } {
+    store.step("mache", ["1", mache.hash.clone()]) { dir =>
+        let zip = store.fetch([mache.clone()])?
+        unpack(open_jar(zip[0])?, dir) { _ => true }?
+    }?
+}
+
+priv fn is_mache(config: Config) -> bool { config.minecraft.mache is .None && config.upstream is .None }
+
+/// Copies Minecraft's resources, unless they're all there already.
+priv fn copy_resources(from: str, to: str) needs { Machine } fails { Problem } {
+    if exists(to) && folder_hash(from)? == folder_hash(to)? { return }
+    remove(to)?
+    copy_files(from, to, files_under(from)?)?
+}

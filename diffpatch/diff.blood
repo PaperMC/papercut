@@ -1,0 +1,162 @@
+namespace diffpatch
+
+/// The hunks that turn `old` into `new`, each with up to `context` unchanged lines around it.
+pub fn diff(old: [u32], new: [u32], context: u64) -> Vec<Hunk> {
+    hunks(edits(old, new), context)
+}
+
+/// Every line of both files in order, with deletes before inserts.
+priv fn edits(old: [u32], new: [u32]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let matches = patience(old, new)
+    let n: u64 = 0
+    for o in 0..old.len() {
+        if matches[o] is .Some(m) {
+            while n < m {
+                out.push(Line { op: .Insert, id: new[n] })
+                n += 1
+            }
+            out.push(Line { op: .Keep, id: old[o] })
+            n += 1
+        } else {
+            out.push(Line { op: .Delete, id: old[o] })
+        }
+    }
+    while n < new.len() {
+        out.push(Line { op: .Insert, id: new[n] })
+        n += 1
+    }
+    out
+}
+
+/// Groups changes into hunks. Two changes share a hunk when their context would touch.
+priv fn hunks(lines: [Line], context: u64) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let old: u64 = 0
+    let new: u64 = 0
+    let at: u64 = 0
+    while at < lines.len() {
+        let first = next_change(lines, at)
+        if first == lines.len() { break }
+        let last = first
+        let next = first
+        while next < lines.len() && next - last <= context * 2 + 1 {
+            last = next
+            next = next_change(lines, next + 1)
+        }
+        let start = if first - at > context { first - context } else { at }
+        let end = std.num.min(last + 1 + context, lines.len())
+
+        // Everything skipped is unchanged, so both files move together.
+        old += start - at
+        new += start - at
+        let hunk = Hunk { old_start: old, new_start: new, lines: lines[start..end].to_vec() }
+        let n = hunk.counts()
+        old += n.old
+        new += n.new
+        out.push(move hunk)
+        at = end
+    }
+    out
+}
+
+priv fn next_change(lines: [Line], from: u64) -> u64 {
+    let at = from
+    while at < lines.len() && lines[at].op == .Keep { at += 1 }
+    at
+}
+
+/// A part of the old file, and the part of the new file to compare it to.
+@derive(Copy)
+priv struct Pair { old: Span, new: Span }
+
+/// For each old line, the new line it became. Matches equal lines at both ends, then lines that
+/// appear exactly once on each side, and does the same again between those.
+priv fn patience(old: [u32], new: [u32]) -> Vec<Option<u64>> {
+    let matches: Vec<Option<u64>> = Vec.filled(old.len(), .None)
+    let most: u32 = 0
+    for id in old { most = std.num.max(most, id) }
+    for id in new { most = std.num.max(most, id) }
+    let seen: Vec<Seen> = Vec.filled(most.to_u64() + 1, Seen { old: .Never, new: .Never })
+    let todo: Vec<Pair> = [Pair { old: Span { start: 0, end: old.len() }, new: Span { start: 0, end: new.len() } }]
+    loop {
+        let Pair { old: a, new: b } = todo.pop() catch { NotFound {} => break }
+        while a.start < a.end && b.start < b.end && old[a.start] == new[b.start] {
+            matches[a.start] = .Some(b.start)
+            a.start += 1
+            b.start += 1
+        }
+        while a.start < a.end && b.start < b.end && old[a.end - 1] == new[b.end - 1] {
+            a.end -= 1
+            b.end -= 1
+            matches[a.end] = .Some(b.end)
+        }
+        // Three lines or fewer can't hold a match the two loops above missed.
+        if a.len() == 0 || b.len() == 0 || a.len() + b.len() <= 3 { continue }
+
+        let anchors = unique_matches(old, new, a, b, mut seen)
+        if anchors.is_empty() { continue }
+        for anchor in anchors {
+            matches[anchor.old] = .Some(anchor.new)
+            todo.push(Pair { old: Span { start: a.start, end: anchor.old }, new: Span { start: b.start, end: anchor.new } })
+            a.start = anchor.old + 1
+            b.start = anchor.new + 1
+        }
+        todo.push(Pair { old: a, new: b })
+    }
+    matches
+}
+
+@derive(Copy)
+priv enum Times { Never, Once { at: u64 }, Many }
+
+@derive(Copy)
+priv struct Seen { old: Times, new: Times }
+
+priv fn Times.again(t: Times, at: u64) -> Times {
+    if t is .Never { .Once(at) } else { .Many }
+}
+
+@derive(Copy)
+priv struct Anchor { old: u64, new: u64 }
+
+/// Lines found once on each side, keeping the longest run that is in the same order in both.
+priv fn unique_matches(old: [u32], new: [u32], a: Span, b: Span, mut seen: Vec<Seen>) -> Vec<Anchor> {
+    for i in a.start..a.end {
+        let id = old[i].to_u64()
+        seen[id].old = seen[id].old.again(i)
+    }
+    for i in b.start..b.end {
+        let id = new[i].to_u64()
+        seen[id].new = seen[id].new.again(i)
+    }
+    let found: Vec<Anchor> = []
+    for i in a.start..a.end {
+        let s = seen[old[i].to_u64()]
+        if s.old is .Once(o) && s.new is .Once(n) { found.push(Anchor { old: o, new: n }) }
+    }
+    // Every call uses the same `seen`, so it has to be empty again.
+    for i in a.start..a.end { seen[old[i].to_u64()] = Seen { old: .Never, new: .Never } }
+    for i in b.start..b.end { seen[new[i].to_u64()] = Seen { old: .Never, new: .Never } }
+    longest_ascending(found)
+}
+
+/// Patience sorting: each anchor goes on the first pile whose top is larger, and remembers the top
+/// of the pile before it.
+priv fn longest_ascending(found: [Anchor]) -> Vec<Anchor> {
+    let tops: Vec<u64> = []
+    let before: Vec<Option<u64>> = []
+    for i in 0..found.len() {
+        let pile = std.slice.partition_point(tops, { top => found[top].new <= found[i].new })
+        before.push(if pile > 0 { .Some(tops[pile - 1]) } else { .None })
+        if pile < tops.len() { tops[pile] = i } else { tops.push(i) }
+    }
+    let out: Vec<Anchor> = []
+    let at: Option<u64> = if tops.is_empty() { .None } else { .Some(tops[tops.len() - 1]) }
+    while at is .Some(i) {
+        out.push(found[i])
+        at = before[i]
+    }
+    out.reverse()
+    out
+}

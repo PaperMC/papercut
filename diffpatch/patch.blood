@@ -1,0 +1,180 @@
+namespace diffpatch
+
+@derive(Copy, Eq, Show)
+pub enum Op { Keep, Delete, Insert }
+
+@derive(Copy, Eq)
+pub struct Line { pub op: Op, pub id: u32 }
+
+/// One `@@` block. Line numbers count from zero.
+@derive(Eq)
+pub struct Hunk {
+    pub old_start: u64
+    pub new_start: u64
+    pub lines: Vec<Line>
+}
+
+@derive(Copy, Eq)
+pub struct Counts { pub old: u64, pub new: u64 }
+
+pub fn Hunk.counts(h: Hunk) -> Counts {
+    let n = Counts { old: 0, new: 0 }
+    for line in h.lines {
+        if line.op != .Insert { n.old += 1 }
+        if line.op != .Delete { n.new += 1 }
+    }
+    n
+}
+
+/// The lines this hunk expects to find.
+pub fn Hunk.old_lines(h: Hunk) -> Vec<u32> {
+    [line.id for line in h.lines if line.op != .Insert]
+}
+
+/// The patch for one file. A path is missing when the patch doesn't have that header.
+pub struct Patch {
+    pub old_path: Option<str>
+    pub new_path: Option<str>
+    pub hunks: Vec<Hunk>
+    /// Whether the patched file ends in a newline.
+    pub final_newline: bool = true
+}
+
+priv const NOWHERE: str = "/dev/null"
+
+pub fn Patch.creates(p: Patch) -> bool { p.old_path is .Some(path) && path == NOWHERE }
+pub fn Patch.deletes(p: Patch) -> bool { p.new_path is .Some(path) && path == NOWHERE }
+
+/// How a hunk header gives the new file's line number. `Auto` writes `_`, so adding a line to one
+/// hunk doesn't change the headers of the hunks after it.
+@derive(Copy, Eq)
+pub enum Header { Auto, Full }
+
+/// A patch that can't be read. `line` counts from one.
+@derive(Eq, Show)
+pub struct BadPatch { pub line: u64, pub message: str }
+
+pub fn Patch.parse(mut book: Book, text: str) -> Patch fails { BadPatch } {
+    let patch = Patch { old_path: .None, new_path: .None, hunks: [] }
+    // Lines the current hunk still owes, by its header.
+    let owed = Counts { old: 0, new: 0 }
+    let last = Op.Keep
+    let shift: i64 = 0
+    let number: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line: view str = text[start..end]
+        number += 1
+
+        if line.starts_with("\\ No newline") {
+            if last != .Delete { patch.final_newline = false }
+            continue
+        }
+
+        if owed.old > 0 || owed.new > 0 {
+            // Editors strip trailing spaces, which turns an empty context line into an empty line.
+            let op: Op = if line.is_empty() { .Keep } else {
+                match line.byte(0) {
+                    ' ' => .Keep,
+                    '-' => .Delete,
+                    '+' => .Insert,
+                    _ => fail BadPatch { line: number, message: "the hunk ends before the line count in its header" },
+                }
+            }
+            if (op != .Insert && owed.old == 0) || (op != .Delete && owed.new == 0) {
+                fail BadPatch { line: number, message: "the hunk is longer than the line count in its header" }
+            }
+            if op != .Insert { owed.old -= 1 }
+            if op != .Delete { owed.new -= 1 }
+            last = op
+            let body: view str = if line.is_empty() { line } else { line[1..line.len()] }
+            let id = book.line(body)
+            patch.hunks[patch.hunks.len() - 1].lines.push(Line { op, id })
+            continue
+        }
+
+        if line.is_empty() { continue }
+        if line.starts_with("@@") {
+            let head = parse_header(line) ?? fail BadPatch { line: number, message: "unreadable hunk header: $line" }
+            let expected = head.old_start.to_i64() + shift
+            if expected < 0 || (head.new_start is .Some(given) && given.to_i64() != expected) {
+                fail BadPatch { line: number, message: "the hunk header should start at line ${expected + 1} of the new file" }
+            }
+            shift += head.counts.new.to_i64() - head.counts.old.to_i64()
+            owed = head.counts
+            patch.hunks.push(Hunk { old_start: head.old_start, new_start: expected.to_u64(), lines: [] })
+        } else if patch.hunks.is_empty() && number == 1 && line.starts_with("--- ") {
+            patch.old_path = .Some(line[4..line.len()].clone())
+        } else if patch.hunks.is_empty() && number == 2 && line.starts_with("+++ ") {
+            patch.new_path = .Some(line[4..line.len()].clone())
+        } else {
+            fail BadPatch { line: number, message: "unexpected line: $line" }
+        }
+    }
+    if owed.old > 0 || owed.new > 0 {
+        fail BadPatch { line: number, message: "the last hunk ends before the line count in its header" }
+    }
+    patch
+}
+
+pub fn Patch.render(p: Patch, book: Book, header: Header) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if p.old_path is .Some(old) && p.new_path is .Some(new) {
+        out.push_str("--- $old\n+++ $new\n")
+    }
+    for hunk in p.hunks {
+        out.push_str(hunk.header(header))
+        out.push_byte('\n')
+        hunk.render_lines(book, mut out)
+    }
+    out
+}
+
+pub fn Hunk.header(h: Hunk, header: Header) -> str {
+    let n = h.counts()
+    match header {
+        .Auto => "@@ -${h.old_start + 1},${n.old} +_,${n.new} @@",
+        .Full => "@@ -${h.old_start + 1},${n.old} +${h.new_start + 1},${n.new} @@",
+    }
+}
+
+pub fn Hunk.render_lines(h: Hunk, book: Book, mut out: std.bytes.Bytes) {
+    for line in h.lines {
+        out.push_byte(match line.op { .Keep => ' ', .Delete => '-', .Insert => '+' })
+        out.push_str(book.text(line.id))
+        out.push_byte('\n')
+    }
+}
+
+@derive(Copy)
+priv struct Head { old_start: u64, new_start: Option<u64>, counts: Counts }
+
+/// Reads `@@ -21,15 +_,32 @@`. A missing count means one line, as in `diff -u`.
+priv fn parse_header(line: view str) -> Option<Head> {
+    let at: u64 = 0
+    if !take(line, mut at, "@@ -") { return .None }
+    let old_start = number(line, mut at)?
+    let old = if take(line, mut at, ",") { number(line, mut at)? } else { 1 }
+    if !take(line, mut at, " +") { return .None }
+    let new_start: Option<u64> = if take(line, mut at, "_") { .None } else { .Some(number(line, mut at)?) }
+    let new = if take(line, mut at, ",") { number(line, mut at)? } else { 1 }
+    if !take(line, mut at, " @@") { return .None }
+    .Some(Head { old_start: from_one(old_start), new_start: new_start.map { move n => from_one(n) }, counts: Counts { old, new } })
+}
+
+/// `diff -u` numbers an empty side from zero.
+priv fn from_one(n: u64) -> u64 { if n == 0 { 0 } else { n - 1 } }
+
+priv fn take(line: view str, mut at: u64, want: str) -> bool {
+    let found = line[at..line.len()].starts_with(want)
+    if found { at += want.len() }
+    found
+}
+
+priv fn number(line: view str, mut at: u64) -> Option<u64> {
+    let n = std.bytes.parse_u64(line, 10, mut at) catch { Malformed { .. } => return .None, std.Overflow {} => return .None }
+    // More lines than that don't fit in a [[Book]].
+    if n <= std.u32.MAX.to_u64() { .Some(n) } else { .None }
+}

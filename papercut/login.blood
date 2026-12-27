@@ -1,0 +1,301 @@
+namespace papercut
+
+/// Logs in to a server through the browser: OAuth's authorization code flow with PKCE, for a public
+/// client that registers itself. What the server supports comes from its own metadata, as with
+/// Cloudflare Access's Managed OAuth. The code comes back to a port on this machine.
+pub struct Login { resource: str, server: LoginServer, file: str }
+
+/// What a server says about where to log in (RFC 9728).
+@derive(std.Json)
+priv struct LoginResource { resource: str, authorization_servers: Vec<str> = [] }
+
+/// What the server to log in to supports, with the defaults of RFC 8414.
+@derive(std.Json)
+priv struct LoginServer {
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    registration_endpoint: str
+    response_types_supported: Vec<str> = []
+    grant_types_supported: Vec<str> = ["authorization_code", "implicit"]
+    token_endpoint_auth_methods_supported: Vec<str> = ["client_secret_basic"]
+    code_challenge_methods_supported: Vec<str> = []
+}
+
+/// How papercut introduces itself (RFC 7591).
+@derive(std.Json)
+priv struct Registration {
+    client_name: str
+    client_uri: str
+    redirect_uris: Vec<str>
+    grant_types: Vec<str>
+    response_types: Vec<str>
+    token_endpoint_auth_method: str
+}
+
+@derive(std.Json)
+priv struct Registered { client_id: str }
+
+@derive(std.Json)
+priv struct TokenAnswer { access_token: str, token_type: str, refresh_token: Option<str> = .None, expires_in: Option<i64> = .None }
+
+@derive(std.Json)
+priv struct TokenError { error: str }
+
+@derive(std.Json, Eq)
+priv struct Credentials { client_id: str, access_token: str, refresh_token: Option<str> = .None, expires_at: Option<i64> = .None }
+
+priv const CALLBACK_PATH: str = "/oauth/callback"
+
+/// A token isn't used in its last seconds, so it can't run out on the way.
+priv const EXPIRY_SKEW_SECONDS: i64 = 30
+
+priv const LOGIN_MINUTES: u64 = 5
+
+/// Finds out how to log in to `resource`.
+priv fn open_login(resource: str) -> Login needs { Machine } fails { Problem } {
+    let (origin, path) = split_url(resource)?
+    let about: LoginResource = login_metadata("$origin/.well-known/oauth-protected-resource${if path == "/" { "" } else { path }}")?
+    if about.resource != resource { fail problem("$resource says it's ${about.resource}, so papercut won't log in") }
+    if about.authorization_servers.len() == 0 { fail problem("$resource doesn't say where to log in") }
+    let issuer = about.authorization_servers[0].clone()
+    let (issuer_origin, issuer_path) = split_url(issuer)?
+    let server: LoginServer = login_metadata("$issuer_origin/.well-known/oauth-authorization-server${without_end(issuer_path, "/")}")?
+    if server.issuer != issuer { fail problem("$issuer says it's ${server.issuer}, so papercut won't log in") }
+    for (supported, needed) in [
+        (server.response_types_supported.clone(), "code"),
+        (server.grant_types_supported.clone(), "authorization_code"),
+        (server.token_endpoint_auth_methods_supported.clone(), "none"),
+        (server.code_challenge_methods_supported.clone(), "S256"),
+    ] { if !supported.contains(needed) { fail problem("papercut can't log in at $issuer, because it doesn't support $needed") } }
+    for url in [server.authorization_endpoint.clone(), server.token_endpoint.clone(), server.registration_endpoint.clone()] {
+        if !url.starts_with("https://") || url.contains("#") { fail problem("papercut can't log in at $issuer, because $url isn't an https URL") }
+    }
+    let name = sha256_hex(std.bytes.of_str("$resource $issuer"))
+    Login { resource: resource.clone(), server, file: "${state_dir()?}/logins/${name[0..32]}.json" }
+}
+
+/// Splits an https URL into the server and the path. Queries and fragments aren't for addresses like these.
+priv fn split_url(url: str) -> (str, str) fails { Problem } {
+    let rest = std.text.strip_prefix(url, "https://") ?? ""
+    let host = rest.split("/")[0].clone()
+    if host == "" || url.contains("?") || url.contains("#") { fail problem("$url has to be an https URL, without a query") }
+    ("https://$host", rest[host.len()..rest.len()].clone())
+}
+
+/// The folder for this machine's own state. It isn't in the store, because that can be shared.
+priv fn state_dir() -> str needs { std.sys.Env } fails { Problem } {
+    let .Some(dir) = std.sys.state_dir() else { fail problem("there's no place to keep logins. Set ${if std.os.windows() { "LOCALAPPDATA" } else { "HOME" }}") }
+    "$dir/papercut"
+}
+
+/// A token for the server. `rejected` is one it didn't accept, or empty.
+pub fn Login.token(login: Login, rejected: str) -> str needs { Machine } fails { Problem } {
+    let before = login.load()
+    {
+        let lock = login.lock()?
+        defer std.sys.Fs.close_quiet(move lock)
+        before = login.load()
+        if before is .Some(saved) {
+            if saved.is_valid() && saved.access_token != rejected { return saved.access_token.clone() }
+            if login.refresh(saved)? is .Some(fresh) && fresh.access_token != rejected { return fresh.access_token.clone() }
+            say("The saved login for ${login.resource} ran out")
+        }
+    }
+    // Without the lock, because this waits for a person.
+    let fresh = login.ask_browser()?
+    let lock = login.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another papercut may have logged in meanwhile.
+    let now = login.load()
+    if now != before && now is .Some(other) && other.is_valid() && other.access_token != rejected { return other.access_token.clone() }
+    if fresh.access_token == rejected { fail problem("${login.resource} doesn't accept the new login either") }
+    login.save(fresh)?
+    fresh.access_token.clone()
+}
+
+priv fn Login.lock(login: Login) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Problem } { lock_file("${without_end(login.file, ".json")}.lock")? }
+
+priv fn Login.load(login: Login) -> Option<Credentials> needs { std.sys.Fs } {
+    // Without a login that can be read, papercut asks for a new one.
+    let text = std.sys.Fs.read_text(login.file) catch { std.sys.IoError { .. } | Malformed { .. } => return .None }
+    .Some(std.json.decode<Credentials>(text) catch { std.json.Bad { .. } => return .None })
+}
+
+/// Blood's own `write` makes files only their owner can read, which is right here.
+priv fn Login.save(login: Login, credentials: Credentials) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.write(login.file, std.slice.to_vec(std.json.encode(credentials))) catch { e => fail problem("can't write ${login.file}: ${reason(e)}") }
+}
+
+priv fn Credentials.is_valid(c: Credentials) -> bool needs { std.sys.Clock } {
+    c.expires_at is .None || c.expires_at is .Some(end) && end > now_seconds()
+}
+
+/// Gets a new token without the browser, if the server lets papercut.
+priv fn Login.refresh(login: Login, old: Credentials) -> Option<Credentials> needs { Machine } fails { Problem } {
+    if !login.can_refresh() { return .None }
+    let .Some(refresh_token) = old.refresh_token else { return .None }
+    let answer = login.ask_token([("grant_type", "refresh_token"), ("client_id", old.client_id.clone()), ("refresh_token", refresh_token.clone())])?
+    if answer.status >= 400 && answer.status < 500 {
+        let error = std.json.decode<TokenError>(body_text(answer)) ?? TokenError { error: "" }
+        if error.error == "invalid_grant" || error.error == "invalid_client" { return .None }
+    }
+    let fresh = login.read_token(answer, old.client_id, .Some(refresh_token.clone()))?
+    login.save(fresh)?
+    .Some(fresh)
+}
+
+priv fn Login.can_refresh(login: Login) -> bool { login.server.grant_types_supported.contains("refresh_token") }
+
+priv fn Login.ask_token(login: Login, fields: Vec<(str, str)>) -> http.ClientResponse needs { http.Client } fails { Problem } {
+    let form = ""
+    std.url.push_query(mut form, "resource", login.resource)
+    for (name, value) in fields {
+        form.push("&")
+        std.url.push_query(mut form, name, value)
+    }
+    let url = login.server.token_endpoint
+    let request = http.ClientRequest.post(url).with_text_body(form).with_header("Content-Type", "application/x-www-form-urlencoded") catch { _ => fail problem("can't ask $url") }
+    send_once(request)?
+}
+
+priv fn Login.read_token(login: Login, answer: http.ClientResponse, client: str, refresh_token: Option<str>) -> Credentials needs { std.sys.Clock } fails { Problem } {
+    let token: TokenAnswer = read_answer(answer)?
+    if token.access_token == "" || !std.text.eq_ignore_ascii_case(token.token_type, "bearer") { fail problem("${login.server.issuer} didn't give papercut a bearer token") }
+    let expires_at: Option<i64> = match token.expires_in {
+        .Some(seconds) => .Some(now_seconds() + if seconds > EXPIRY_SKEW_SECONDS { seconds - EXPIRY_SKEW_SECONDS } else { 0 }),
+        .None => .None,
+    }
+    let kept = if token.refresh_token is .Some(_) { token.refresh_token.clone() } else { refresh_token.clone() }
+    Credentials { client_id: client.clone(), access_token: token.access_token.clone(), refresh_token: kept, expires_at }
+}
+
+/// Lets the person log in with their browser, and waits for it to come back with a code.
+priv fn Login.ask_browser(login: Login) -> Credentials needs { Machine } fails { Problem } {
+    let listener = http.listen(0) catch { e => fail problem("can't wait for the browser: ${reason(e)}") }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { e => fail problem("can't wait for the browser: ${reason(e)}") }
+    let redirect = "http://127.0.0.1:$port$CALLBACK_PATH"
+    let client = login.register(redirect)?
+    let verifier = pkce_verifier()?
+    let state = random_text()?
+
+    let url = login.server.authorization_endpoint.clone()
+    for (name, value) in [
+        ("response_type", "code"), ("client_id", client.clone()), ("redirect_uri", redirect.clone()), ("resource", login.resource.clone()),
+        ("state", state.clone()), ("code_challenge", sha256_url(verifier)), ("code_challenge_method", "S256"),
+    ] {
+        let longer = ""
+        std.url.push_with_query(mut longer, url, name, value)
+        url = longer
+    }
+    say("Log in to ${login.resource} in your browser:\n$url")
+    if !open_browser(url) { say("The browser didn't open, so open that URL yourself") }
+
+    let code = wait_for_code(listener, state)?
+    let answer = login.ask_token([("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", code), ("redirect_uri", redirect), ("code_verifier", verifier)])?
+    let fresh = login.read_token(answer, client, .None)?
+    say("Logged in")
+    fresh
+}
+
+priv fn Login.register(login: Login, redirect: str) -> str needs { http.Client } fails { Problem } {
+    let grants: Vec<str> = ["authorization_code"]
+    if login.can_refresh() { grants.push("refresh_token") }
+    let about = Registration {
+        client_name: "papercut", client_uri: "https://github.com/PaperMC/papercut",
+        redirect_uris: [redirect.clone()], grant_types: grants, response_types: ["code"], token_endpoint_auth_method: "none",
+    }
+    let answer = send_once(http.ClientRequest.post(login.server.registration_endpoint).with_json(about))?
+    let registered: Registered = read_answer(answer) catch { Problem { message } => fail problem("$message\nWith Cloudflare Access, the application has to allow loopback clients") }
+    registered.client_id.clone()
+}
+
+/// What the browser came back with.
+priv enum Return { Code(str), Refused(str) }
+
+/// The page the browser ends up on.
+priv layer Callback(state: str, result: std.sync.Shared<std.sync.Mutex<Option<Return>>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, CALLBACK_PATH, 0)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        // Anything else on this machine could ask too, so only the right state counts.
+        if (std.url.query_param(query, "state") ?? "") != state { return http.Response.text(400, "This isn't the login papercut is waiting for.\n") }
+        let code = std.url.query_param(query, "code") ?? ""
+        let error = std.url.query_param(query, "error") ?? ""
+        let refused = error != "" || code == ""
+        let message = if error != "" { "the login failed: $error" } else { "the login came back without a code" }
+        std.sync.Shared.with_mutex(result, { mut to => to = .Some(if refused { Return.Refused(message.clone()) } else { Return.Code(code.clone()) }) })
+        if refused { http.Response.text(400, "papercut: $message\n") } else { http.Response.text(200, "You're logged in. You can close this tab.\n") }
+    }
+}
+
+priv fn wait_for_code(listener: std.os.Fd, state: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let result: std.sync.Shared<std.sync.Mutex<Option<Return>>> = std.sync.Shared.new_mutex<Option<Return>>(.None)
+    defer std.sync.Shared.release_mutex(move result)
+    let end = std.sys.Clock.now() / 1_000_000 + LOGIN_MINUTES * 60_000
+    provide { Callback(state.clone(), result) } {
+        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(100), drain_ms: 1000 }, { now =>
+            if now > end || std.sync.Shared.with_mutex(result, { found => found is .Some(_) }) { .Stop } else { .Continue }
+        }) catch { _ => fail problem("can't wait for the browser") }
+    }
+    let found = std.sync.Shared.with_mutex(result, { mut found => std.mem.replace(mut found, .None) })
+    match found {
+        .Some(.Code(code)) => code,
+        .Some(.Refused(message)) => fail problem(message),
+        .None => fail problem("nobody logged in within $LOGIN_MINUTES minutes"),
+    }
+}
+
+priv fn open_browser(url: str) -> bool needs { std.sys.Process } {
+    let opener = match std.os.target() {
+        .MacOs => command("open", [url.clone()]),
+        .Windows => command("rundll32", ["url.dll,FileProtocolHandler", url.clone()]),
+        _ => command("xdg-open", [url.clone()]),
+    }
+    opener.stdout = .Null
+    opener.stderr = .Null
+    // The opener only hands over the URL, so one that's still running after this failed.
+    opener.timeout_ns = 5_000_000_000
+    let out = std.sys.Process.run_status(opener) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code(0)
+}
+
+priv fn random_text() -> str needs { std.sys.Random } fails { Problem } {
+    std.enc.base64_str(random_bytes(32)?, .UrlNoPad)
+}
+
+/// The secret that proves the code is papercut's. Its hash starts with a letter or digit, because
+/// not every server takes one that starts with - or _.
+priv fn pkce_verifier() -> str needs { std.sys.Random } fails { Problem } {
+    loop {
+        let verifier = random_text()?
+        let hash = sha256_url(verifier)
+        if !hash.starts_with("-") && !hash.starts_with("_") { return verifier }
+    }
+}
+
+priv fn sha256_url(text: str) -> str { std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .UrlNoPad) }
+
+priv fn login_metadata<T: std.Json>(url: str) -> T needs { http.Client } fails { Problem } { read_answer(send_once(http.ClientRequest.get(url))?)? }
+
+priv fn send_once(request: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Problem } {
+    let url = request.url.clone()
+    http.Client.execute(request.clone().with_timeout(http.ClientTimeout { total_ms: 30_000 })) catch { e => fail problem("can't reach $url: ${e.describe()}") }
+}
+
+priv fn read_answer<T: std.Json>(answer: http.ClientResponse) -> T fails { Problem } {
+    let text = accepted_text(answer)?
+    std.json.decode<T>(text) catch { e => fail problem("${answer.url} answered something papercut doesn't understand: ${e.format()}") }
+}
+
+/// The text of an answer that isn't an error.
+priv fn accepted_text(answer: http.ClientResponse) -> str fails { Problem } {
+    let text = body_text(answer)
+    if !answer.is_ok() { fail problem("${answer.url} answered ${answer.status}: $text") }
+    text
+}
+
+priv fn body_text(answer: http.ClientResponse) -> str { answer.text() ?? "" }

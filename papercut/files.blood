@@ -1,0 +1,189 @@
+namespace papercut
+
+priv fn reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "it doesn't exist",
+        .Exists => "it already exists",
+        _ => std.text.show(e.kind),
+    }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bytes = read_bytes(path)?
+    std.text.from_utf8(bytes) catch { Malformed { .. } => fail problem("can't read $path: it isn't UTF-8") }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read(path) catch { e => fail problem("can't read $path: ${reason(e)}") }
+}
+
+/// Writes a file, making the folders above it.
+priv fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {
+    make_dir(parent_of(path))?
+    put_file(path, bytes)?
+}
+
+/// Writes a file into a folder that exists. Blood's own `write` makes files only their owner can read.
+priv fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Problem } { put_with_mode(path, bytes, 0o666)? }
+
+/// Writes a file, or replaces it all at once, so there's never half of one. 0o777 makes it one that can be run.
+priv fn replace_file(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Problem } {
+    make_dir(parent_of(path))?
+    try {
+        let file = std.sys.AtomicFile.create(path, mode)?
+        file.write_all(bytes) catch { e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        } }
+        std.sys.AtomicFile.commit(move file)?
+    } catch { e => fail problem("can't write $path: ${reason(e)}") }
+}
+
+priv fn put_with_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { Problem } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode) catch { e => fail problem("can't write $path: ${reason(e)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail problem("can't write $path: ${reason(e)}") }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail problem("can't create $path: ${reason(e)}") }
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.remove_tree(path) catch { e => fail problem("can't remove $path: ${reason(e)}") }
+}
+
+priv fn move_to(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    make_dir(parent_of(to))?
+    std.sys.Fs.rename(from, to) catch { e => fail problem("can't move $from to $to: ${reason(e)}") }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn parent_of(path: str) -> str {
+    let parent = std.path.parent(path) ?? ""
+    if parent == "" { "." } else { parent }
+}
+
+/// Removes a temporary folder. If that fails it's only wasted space, so it's not worth stopping for.
+priv fn discard(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.resolve(path) catch { e => fail problem("can't find $path: ${reason(e)}") }
+}
+
+priv fn leaf(path: str) -> str {
+    std.path.file_name(path) ?? ""
+}
+
+/// Every file under `root`, as sorted paths relative to it. A missing folder has no files, and
+/// `.git` is skipped.
+priv fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<str> = []
+    if !exists(root) { return out }
+    let options = walk.Options.new([root.clone()])
+    options.hidden = true
+    options.no_ignore = true
+    let files = walk.Walk.new(options)
+    while files.next() is .Some(entry) { if entry.kind != .Dir { out.push(entry.rel.clone()) } }
+    if files.all_errors().len() > 0 { fail problem("can't list $root: ${files.all_errors()[0]}") }
+    out.sort()
+    out
+}
+
+/// Runs `work` on every item in parallel, `share` of them per task, and returns the results in item order.
+/// If some fail, it's the first of them in item order that counts, no matter which one was first in time.
+priv fn map_each<T: std.Shareable, U: std.Portable>(items: [T], share: u64, work: T -> Result<U, Problem> from {}) -> Vec<U> needs { std.tasks.Tasks } fails { Problem } {
+    let out: Vec<U> = Vec.with_capacity(items.len())
+    for done in move std.tasks.par_map_dynamic(items, share, work) { out.push(done?) }
+    out
+}
+
+/// Copies files between folders. The filesystem shares their contents when it can.
+priv fn copy_files(from: str, to: str, files: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let folders: Set<str> = Set.new()
+    for file in files { folders.insert(parent_of("$to/$file")) }
+    for folder in folders.items_view() { make_dir(folder)? }
+    let _ = map_each(files, 8) { file => try copy_file("$from/$file", "$to/$file") }?
+}
+
+/// Whether both exist and have the same content.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { Problem } { exists(b) && read_bytes(a)? == read_bytes(b)? }
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => fail problem("can't copy $from to $to: ${reason(e)}") }
+}
+
+priv const JAR_LIMITS: zip.Options = zip.Options {
+    max_entries: 200_000, max_archive_bytes: 1 << 30, max_entry_bytes: 1 << 30, max_inflated_bytes: 1 << 32, max_inflate_bytes: 1 << 30,
+}
+
+priv fn open_jar(path: str) -> zip.Archive needs { std.sys.Fs } fails { Problem } {
+    read_jar(read_bytes(path)?, path)?
+}
+
+/// Reads a jar that's in memory. `from` is for the message when it isn't one.
+priv fn read_jar(bytes: [u8], from: str) -> zip.Archive fails { Problem } {
+    zip.Archive.from_bytes_with(bytes, JAR_LIMITS) catch { e => fail problem("can't read $from: ${std.text.show(e)}") }
+}
+
+priv fn jar_bytes(jar: zip.Archive, name: str) -> Vec<u8> fails { Problem } {
+    jar.bytes(name, JAR_LIMITS) catch { _ => fail problem("the jar has no readable $name") }
+}
+
+priv fn jar_text(jar: zip.Archive, name: str) -> str fails { Problem } {
+    let bytes = jar_bytes(jar, name)?
+    std.text.from_utf8(bytes) catch { _ => fail problem("$name in the jar isn't UTF-8") }
+}
+
+/// Unpacks the jar entries `keep` picks, by their path in the jar.
+priv fn unpack(jar: zip.Archive, to: str, keep: (str) -> bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let picked: Vec<u64> = []
+    let folders: Set<str> = Set.new()
+    let entries = jar.entries()
+    for i in 0..entries.len() {
+        let path = entries[i].path
+        if path.ends_with("/") || !keep(path) { continue }
+        if !stays_inside(std.path.host_flavor(), path) { fail problem("the jar has an unsafe path: $path") }
+        folders.insert(parent_of("$to/$path"))
+        picked.push(i)
+    }
+    for folder in folders.items_view() { make_dir(folder)? }
+    let _ = map_each(picked, 8) { i => try unpack_one(jar, i, to) }?
+}
+
+/// Whether a path in a jar, which always uses /, can't lead out of the folder it's unpacked to. On Windows
+/// \ also separates folders, and : comes after a drive. Neither can be in a file's name there.
+priv fn stays_inside(flavor: std.path.PathFlavor, path: str) -> bool {
+    if path.starts_with("/") || path.split("/").contains("..") { return false }
+    flavor is .Posix || !path.contains("\\") && !path.contains(":")
+}
+
+priv fn unpack_one(jar: zip.Archive, i: u64, to: str) needs { std.sys.Fs } fails { Problem } {
+    let path = jar.entries()[i].path
+    let bytes = jar.bytes_at(i, JAR_LIMITS) catch { e => fail problem("can't unpack $path: ${std.text.show(e)}") }
+    put_file("$to/$path", bytes)?
+}
+
+/// Adds files to a jar, compressing them in parallel.
+priv fn add_files(mut jar: zip.Archive, from: str, files: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    for entry in move map_each(files, 32, { file => try jar_entry(from, file) })? {
+        let path = entry.path.clone()
+        jar.put_entry(move entry) catch { e => fail problem("can't add $path to the jar: ${std.text.show(e)}") }
+    }
+}
+
+priv fn jar_entry(from: str, file: str) -> zip.Entry needs { std.sys.Fs } fails { Problem } {
+    compress(file, read_bytes("$from/$file")?)?
+}
+
+priv fn compress(path: str, bytes: [u8]) -> zip.Entry fails { Problem } {
+    let one = zip.Archive.new()
+    one.put(path, bytes, .Deflated) catch { e => fail problem("can't compress $path: ${std.text.show(e)}") }
+    one.entries()[0].clone()
+}
+
+/// JSON for people to read too, with a newline at the end.
+priv fn pretty_json<T: std.Json>(value: T) -> str { "${std.json.encode_pretty_with(value, std.json.PrettyOptions {})}\n" }
+
+priv fn without_end(text: str, end: str) -> str { std.text.strip_suffix(text, end) ?? text }

@@ -1,0 +1,10 @@
+/// Patches between binary files, in the format Paperclip's jbsdiff reads. Pure: no file access.
+///
+/// Made for jars. Most of their bytes are compressed, and those are either unchanged or completely different.
+/// It only looks for matches of 32 bytes or more, so patches for uncompressed programs may be larger than the
+/// original bsdiff's.
+Package {
+    name: "bsdiff"
+    caps: []
+    test_caps: [.Scheduler]
+}

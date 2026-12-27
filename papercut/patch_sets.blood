@@ -1,0 +1,117 @@
+namespace papercut
+
+/// How to write patches. If a patch set leaves one out, the project's `patchDefaults` apply.
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PatchOptions {
+    /// Write file patches in Git's format, for 3-way merges.
+    pub git_file_patches: Option<bool> = .None
+    /// Leave a feature patch alone when only its blob hashes changed.
+    pub filter_feature_patches: Option<bool> = .None
+}
+
+/// Fills in missing options from `defaults`.
+pub fn PatchOptions.fill(mut o: PatchOptions, defaults: PatchOptions) {
+    o.git_file_patches = .Some(o.git_file_patches ?? defaults.git_file_patches ?? false)
+    o.filter_feature_patches = .Some(o.filter_feature_patches ?? defaults.filter_feature_patches ?? true)
+}
+
+/// The patches for Minecraft. In the config, `patches: "folder"` means `folder/sources`, `folder/resources`
+/// and so on, and each of those can also be set by itself.
+pub struct Patches {
+    pub sources: str
+    pub resources: str = ""
+    pub features: str = ""
+    pub rejects: str = ""
+    pub options: PatchOptions = PatchOptions {}
+}
+
+/// The patches for a folder of the upstream, written the same way.
+pub struct DirPatches {
+    pub files: str
+    pub features: str = ""
+    pub rejects: str = ""
+    pub options: PatchOptions = PatchOptions {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct WrittenPatches {
+    @std.Json(omit_empty)
+    path: str = ""
+    sources: Option<str> = .None
+    resources: Option<str> = .None
+    features: Option<str> = .None
+    rejects: Option<str> = .None
+    git_file_patches: Option<bool> = .None
+    filter_feature_patches: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct WrittenDirPatches {
+    @std.Json(omit_empty)
+    path: str = ""
+    files: Option<str> = .None
+    features: Option<str> = .None
+    rejects: Option<str> = .None
+    git_file_patches: Option<bool> = .None
+    filter_feature_patches: Option<bool> = .None
+}
+
+impl std.Json for Patches {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let written = WrittenPatches {
+            sources: .Some(x.sources.clone()), resources: .Some(x.resources.clone()), features: .Some(x.features.clone()), rejects: .Some(x.rejects.clone()),
+            git_file_patches: x.options.git_file_patches, filter_feature_patches: x.options.filter_feature_patches,
+        }
+        std.Json.to_json(written, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let p = match std.Json.from_json_at<TextOr<WrittenPatches>>(bytes, mut at, depth)? { .Text(path) => WrittenPatches { path }, .Object(written) => written }
+        Patches {
+            sources: patch_folder(p.path, p.sources, "sources", start)?, resources: p.resources ?? inside(p.path, "resources"),
+            features: p.features ?? inside(p.path, "features"), rejects: p.rejects ?? inside(p.path, "rejected"),
+            options: PatchOptions { git_file_patches: p.git_file_patches, filter_feature_patches: p.filter_feature_patches },
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "patches", found: .Missing } }
+}
+
+impl std.Json for DirPatches {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let written = WrittenDirPatches {
+            files: .Some(x.files.clone()), features: .Some(x.features.clone()), rejects: .Some(x.rejects.clone()),
+            git_file_patches: x.options.git_file_patches, filter_feature_patches: x.options.filter_feature_patches,
+        }
+        std.Json.to_json(written, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let p = match std.Json.from_json_at<TextOr<WrittenDirPatches>>(bytes, mut at, depth)? { .Text(path) => WrittenDirPatches { path }, .Object(written) => written }
+        DirPatches {
+            files: patch_folder(p.path, p.files, "files", start)?,
+            features: p.features ?? inside(p.path, "features"), rejects: p.rejects ?? inside(p.path, "rejected"),
+            options: PatchOptions { git_file_patches: p.git_file_patches, filter_feature_patches: p.filter_feature_patches },
+        }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "patches", found: .Missing } }
+}
+
+/// The one folder a patch set has to have, named by itself or as the usual one in `path`.
+priv fn patch_folder(path: str, named: Option<str>, name: str, at: u64) -> str fails { std.json.Bad } {
+    if named is .Some(folder) { return folder.clone() }
+    if path == "" { fail std.json.Bad { at, field: .Some(name.clone()), expected: "a folder", found: .Missing } }
+    "$path/$name"
+}
+
+priv fn inside(path: str, name: str) -> str { if path == "" { "" } else { "$path/$name" } }

@@ -1,0 +1,179 @@
+namespace papercut
+
+priv fn source_checkout(config: Config) -> Checkout {
+    let mc = config.minecraft
+    Checkout {
+        name: config.name.clone(), dir: "${mc.output}/java", git_patches: mc.patches.options.git_file_patches ?? false, filter: mc.patches.options.filter_feature_patches ?? true,
+        patches: mc.patches.sources.clone(), features: mc.patches.features.clone(), rejects: "${mc.patches.rejects}/sources",
+    }
+}
+
+priv fn resource_checkout(config: Config) -> Checkout {
+    let mc = config.minecraft
+    Checkout {
+        name: "${config.name} resources", dir: "${mc.output}/resources", git_patches: mc.patches.options.git_file_patches ?? false, filter: mc.patches.options.filter_feature_patches ?? true,
+        patches: mc.patches.resources.clone(), features: "", rejects: "${mc.patches.rejects}/resources",
+    }
+}
+
+priv fn dir_checkout(config: Config, set: UpstreamDir) -> Checkout {
+    Checkout {
+        name: "${config.name} ${set.output}", dir: set.output.clone(), git_patches: set.patches.options.git_file_patches ?? false, filter: set.patches.options.filter_feature_patches ?? true,
+        patches: set.patches.files.clone(), features: set.patches.features.clone(), rejects: set.patches.rejects.clone(),
+    }
+}
+
+/// The folder a task works in.
+pub fn Config.checkout(config: Config, task: Task) -> Checkout {
+    match task {
+        .Resources => resource_checkout(config),
+        .DirFiles(i) | .DirFeatures(i) => dir_checkout(config, config.upstream_dirs[i]),
+        _ => source_checkout(config),
+    }
+}
+
+/// Opens the project in the current folder, and brings its lock up to date.
+priv fn open_own(config: Config, request: Request) -> World needs { Machine } fails { Problem } {
+    let world = open_world(Store.open_for(request.user, config)?, config)?
+    let pins = world.chain[world.own()].pins
+    pins.save()?
+    if is_mache(config) { write_for_gradle(config, world.store, pins.new.minecraft)? }
+    world
+}
+
+/// Sets up a project. Stops at the first task that fails.
+priv fn apply_project(config: Config, request: Request) -> u8 needs { Machine } fails { Problem } {
+    let fuzzy = request.options.mode is .Fuzzy
+    let tasks = if fuzzy {
+        file_plan(config, request.targets, "--fuzzy", { task => task is .Sources || task is .DirFiles(_) || task is .SingleFiles })?
+    } else { plan(config, request.targets)? }
+    let world = open_own(config, request)?
+    if is_mache(config) { copy_resources(resources(world.store, world.game, false)?.dir, "${config.minecraft.output}/resources")? }
+    // The feature patch task whose folder is already at the right commit, because its file patches were just applied.
+    let ready: Option<Task> = .None
+    for task in tasks {
+        let fits = match task {
+            .SingleFiles => apply_single_files(world, config, request.options)?,
+            .Resources | .Sources | .DirFiles(_) => {
+                let (base, old) = task_base(world, config, task)?
+                let next = feature_task(tasks, task)
+                let result = config.checkout(task).apply_files(base, old, request.options, next is .Some(_))?
+                if result is .Applied { ready = next }
+                !(result is .Rejected)
+            },
+            .Features | .DirFeatures(_) => {
+                let (base, old) = task_base(world, config, task)?
+                config.checkout(task).apply_features(base, old, ready == .Some(task))?
+            },
+        }
+        if !fits { return 1 }
+    }
+    0
+}
+
+/// The task for the feature patches that go on top of `task`, if it's one of `tasks`.
+priv fn feature_task(tasks: Vec<Task>, task: Task) -> Option<Task> {
+    let next: Task = match task {
+        .Sources => .Features,
+        .DirFiles(i) => .DirFeatures(i),
+        _ => return .None,
+    }
+    if tasks.contains(next) { .Some(next) } else { .None }
+}
+
+priv fn move_project(config: Config, request: Request) -> u8 needs { Machine } fails { Problem } {
+    let tasks = file_plan(config, request.targets, "apply-or-move", { task => task is .Sources || task is .DirFiles(_) })?
+    let world = open_own(config, request)?
+    for task in tasks {
+        let (base, old) = task_base(world, config, task)?
+        config.checkout(task).apply_or_move(base, old)?
+    }
+    0
+}
+
+priv fn rebuild_project(config: Config, request: Request) -> u8 needs { Machine } fails { Problem } {
+    for task in plan(config, request.targets)? {
+        match task {
+            .SingleFiles => {
+                let world = open_own(config, request)?
+                for file in config.upstream_files { rebuild_file(world, world.own(), file)? }
+            },
+            .Resources | .Sources | .DirFiles(_) => { config.checkout(task).rebuild_files()? },
+            .Features | .DirFeatures(_) => { config.checkout(task).rebuild_features()? },
+        }
+    }
+    0
+}
+
+/// What a task's patches apply to, and the project's old version during an update.
+priv fn task_base(world: World, config: Config, task: Task) -> (Base, Option<Before>) needs { Machine } fails { Problem } {
+    let own = world.own()
+    match task {
+        .Resources => (resource_base(world, own)?, .None),
+        .DirFiles(i) | .DirFeatures(i) => (dir_base(world, own, config.upstream_dirs[i])?, old_dir(world, config, config.upstream_dirs[i].output)?),
+        _ => updated_sources(world, config)?,
+    }
+}
+
+/// What the source patches apply to. During an update, that's the new Minecraft on top of the old one, and
+/// the second result is the project's old version with all its patches applied.
+priv fn updated_sources(world: World, config: Config) -> (Base, Option<Before>) needs { Machine } fails { Problem } {
+    let base = source_base(world, world.own())?
+    let .Some(past) = open_old(world.store, config)? else { return (base, .None) }
+    let last = past.own()
+    let old = before(world.store, source_checkout(past.chain[last].config), source_base(past, last)?)?
+    (update_base(world.store, old, base)?, .Some(old))
+}
+
+/// A folder of the upstream before the update, with this project's patches. The upstream's real
+/// history already leads from its old commit to the new one, so nothing has to go on top of it.
+priv fn old_dir(world: World, config: Config, output: str) -> Option<Before> needs { Machine } fails { Problem } {
+    let .Some(past) = open_old(world.store, config)? else { return .None }
+    let last = past.own()
+    let then = past.chain[last].config
+    for set in then.upstream_dirs {
+        if set.output == output { return .Some(before(world.store, dir_checkout(then, set), dir_base(past, last, set)?)?) }
+    }
+    .None
+}
+
+priv fn before(store: Store, checkout: Checkout, base: Base) -> Before needs { Machine } fails { Problem } {
+    let step = finished(store, checkout, base)?
+    Before { repo: step.dir.clone(), key: step.key.clone(), patches: checkout.patches.clone(), features: checkout.features.clone() }
+}
+
+/// Doesn't stop at a patch that doesn't fit, so one run shows every problem.
+priv fn apply_single_files(world: World, config: Config, options: diffpatch.Options) -> bool needs { Machine } fails { Problem } {
+    let fits = true
+    for file in config.upstream_files { fits = apply_file(world, world.own(), file, options)? && fits }
+    fits
+}
+
+priv fn apply_file(world: World, i: u64, file: UpstreamFile, options: diffpatch.Options) -> bool needs { Machine } fails { Problem } {
+    let old = upstream_file(world, i, file.from)?
+    let rejects = "${file.patch}.rej"
+    remove(rejects)?
+    let text = old.clone()
+    let fits = true
+    if exists(file.patch) {
+        let patch = read_text(file.patch)?
+        let done = diffpatch.patch_text(old, patch, options) catch { e => fail problem("${file.patch}:${e.line}: ${e.message}") }
+        text = done.text.to_str() ?? ""
+        if done.rejects is .Some(rest) {
+            write_file(rejects, rest)?
+            say("${file.output}: some hunks didn't fit. They're in $rejects")
+            fits = false
+        }
+    }
+    let same = if exists(file.output) { read_text(file.output)? == text } else { false }
+    if !same { write_file(file.output, std.bytes.of_str(text))? }
+    fits
+}
+
+priv fn rebuild_file(world: World, i: u64, file: UpstreamFile) needs { Machine } fails { Problem } {
+    let old = upstream_file(world, i, file.from)?
+    match diffpatch.diff_text(file.from, .Some(old), .Some(read_text(file.output)?), 3, .Auto) {
+        .Some(patch) => { write_file(file.patch, patch)? },
+        .None => { remove(file.patch)? },
+    }
+}

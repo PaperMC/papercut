@@ -1,0 +1,125 @@
+/// Makes patches in the format of bsdiff 4, but with gzip where that's smaller than bzip2. Paperclip's
+/// jbsdiff detects which one it is.
+namespace bsdiff
+
+/// The patch that turns `old` into `new`.
+pub fn diff(old: [u8], new: [u8]) -> Vec<u8> needs { std.tasks.Tasks } { write_patch(old, new, steps_between(old, new)) }
+
+/// A stretch of the new file: first `similar` bytes to add to the old file's at `old`, then `added`
+/// bytes that are only in the new file.
+@derive(Copy)
+priv struct Step { new: u64, old: u64, similar: u64, added: u64 }
+
+/// How far a match can be extended. `to_end` is set if nothing stopped it before the limit.
+@derive(Copy)
+priv struct Reach { len: u64, to_end: bool }
+
+/// Extending a match stops when its score is this far below the best one.
+priv const GIVE_UP: i64 = 32
+
+/// For more bytes than this, bzip2 isn't tried if gzip saves less than a tenth.
+priv const COMPRESSED: u64 = 1000000
+
+/// The steps that make the new file from the old one.
+priv fn steps_between(old: [u8], new: [u8]) -> Vec<Step> needs { std.tasks.Tasks } {
+    let steps: Vec<Step> = []
+    let step = Step { new: 0, old: 0, similar: 0, added: 0 }
+    for found in find_matches(old, new) {
+        // Extends the last step forward and this match backward, into the gap between them
+        let gap = found.new - (step.new + step.similar)
+        let forward = step.reach_forward(old, new, gap)
+        if forward.to_end && step.old + step.similar + gap == found.old {
+            step.similar += gap + found.len
+            continue
+        }
+        let back = reach(std.num.min(gap, found.old), { i => old[found.old - i - 1] == new[found.new - i - 1] }).len
+        let overlap = std.num.max(forward.len + back, gap) - gap
+        step.similar += forward.len - overlap
+        let keep = split_overlap(old, new, step.old + step.similar, found.old - back, step.new + step.similar, overlap)
+        step.similar += keep
+        back -= keep
+        step.added = found.new - back - (step.new + step.similar)
+        steps.push(step)
+        step = Step { new: found.new - back, old: found.old - back, similar: back + found.len, added: 0 }
+    }
+    step.similar += step.reach_forward(old, new, new.len() - (step.new + step.similar)).len
+    step.added = new.len() - (step.new + step.similar)
+    if new.len() > 0 { steps.push(step) }
+    steps
+}
+
+priv fn Step.reach_forward(step: Step, old: [u8], new: [u8], limit: u64) -> Reach {
+    let old_at = step.old + step.similar
+    let new_at = step.new + step.similar
+    reach(limit, { i => old_at + i < old.len() && old[old_at + i] == new[new_at + i] })
+}
+
+/// Extends a match. Bytes that are the same raise the score, and others lower it.
+@inline
+priv fn reach(limit: u64, is_same: u64 -> bool) -> Reach {
+    let score: i64 = 0
+    let best: i64 = 0
+    let len: u64 = 0
+    for i in 0..limit {
+        score += if is_same(i) { 1 } else { -1 }
+        if score > best { best = score; len = i + 1 }
+        if best >= score + GIVE_UP { return Reach { len, to_end: false } }
+    }
+    Reach { len, to_end: true }
+}
+
+/// Where two matches overlap, this is how many of the bytes the first one keeps.
+priv fn split_overlap(old: [u8], new: [u8], first: u64, second: u64, at: u64, overlap: u64) -> u64 {
+    let score: i64 = 0
+    let best: i64 = 0
+    let keep: u64 = 0
+    for i in 0..overlap {
+        if new[at + i] == old[first + i] { score += 1 }
+        if new[at + i] == old[second + i] { score -= 1 }
+        if score > best { best = score; keep = i + 1 }
+    }
+    keep
+}
+
+priv fn write_patch(old: [u8], new: [u8], steps: [Step]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let size: u64 = 0
+    for step in steps { size += step.similar }
+    let control: Vec<u8> = Vec.with_capacity(steps.len() * 24)
+    let similar: Vec<u8> = Vec.with_capacity(size)
+    let added: Vec<u8> = Vec.with_capacity(new.len() - size)
+    for k in 0..steps.len() {
+        let step = steps[k]
+        for i in 0..step.similar { similar.push(new[step.new + i].wrapping_sub(old[step.old + i])) }
+        let middle = step.new + step.similar
+        added.push_bytes(new[middle..middle + step.added])
+        let next = if k + 1 < steps.len() { steps[k + 1].old } else { step.old + step.similar }
+        push_number(mut control, step.similar.to_i64())
+        push_number(mut control, step.added.to_i64())
+        push_number(mut control, next.to_i64() - (step.old + step.similar).to_i64())
+    }
+    let parts: Vec<Vec<u8>> = [control, similar, added]
+    let packed = std.tasks.par_map_dynamic(parts, 1, { part => pack(part) })
+    parts.clear()
+    let out: Vec<u8> = Vec.with_capacity(32 + packed[0].len() + packed[1].len() + packed[2].len())
+    out.push_bytes(b"BSDIFF40")
+    push_number(mut out, packed[0].len().to_i64())
+    push_number(mut out, packed[1].len().to_i64())
+    push_number(mut out, new.len().to_i64())
+    for part in packed { out.push_bytes(part) }
+    out
+}
+
+/// Compresses with gzip or bzip2, whichever is smaller.
+priv fn pack(d: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let small: Vec<u8> = Vec.with_capacity(d.len() + d.len() / 1000 + 100)
+    let _ = std.compress.gzip.compress_level_into(d, 7, mut small)
+    if d.len() > COMPRESSED && small.len() > d.len() / 10 * 9 { return small }
+    let other = bzip2.compress(d)
+    if other.len() < small.len() { other } else { small }
+}
+
+/// bsdiff stores the absolute value, with the sign in the highest bit.
+priv fn push_number(mut out: Vec<u8>, n: i64) {
+    let bits: u64 = if n < 0 { (0 - n).to_u64() | (1u64 << 63) } else { n.to_u64() }
+    out.push_u64_le(bits)
+}

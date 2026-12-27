@@ -1,0 +1,7 @@
+.blood/
+/bin/
+/publish/build/
+/publish/.gradle/
+/publish/.kotlin/
+/gradle-plugin/build/
+/.maven/

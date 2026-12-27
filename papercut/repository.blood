@@ -1,0 +1,197 @@
+namespace papercut
+
+/// The entry in `repositories` for the local Maven repository, where `publishToMavenLocal` goes.
+priv const MAVEN_LOCAL: str = "mavenLocal"
+
+priv fn is_snapshot(name: str) -> bool {
+    let parts = name.split("@")[0].split(":")
+    parts.len() > 2 && parts[2].ends_with("-SNAPSHOT")
+}
+
+/// The folder of the local Maven repository, found like Gradle does: from the user's Maven settings,
+/// then from the ones of the Maven install, then the default.
+priv fn maven_local() -> str needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let .Some(home) = std.sys.home_dir() else { fail problem("there's no home folder to find the local Maven repository in") }
+    let files: Vec<str> = ["$home/.m2/settings.xml"]
+    if std.sys.Env.var_non_empty("M2_HOME") is .Some(maven) { files.push("$maven/conf/settings.xml") }
+    for file in files {
+        if !exists(file) { continue }
+        let folder = local_repository(read_text(file)?, file)?
+        if folder != "" { return fill_in(folder, home, file)? }
+    }
+    "$home/.m2/repository"
+}
+
+/// The `localRepository` of a Maven settings file, or nothing.
+priv fn local_repository(text: str, file: str) -> str fails { Problem } {
+    for element in elements(text, file)? { if element.name == "localRepository" { return element.text.clone() } }
+    ""
+}
+
+/// Replaces the variables Maven allows in a path.
+priv fn fill_in(folder: str, home: str, file: str) -> str needs { std.sys.Env } fails { Problem } {
+    let parts = folder.split("$${")
+    let out = parts[0].clone()
+    for part in parts.slice(1, parts.len()) {
+        // Without a }, all of it is the name.
+        let (name, rest) = match (try part.split_once("}")) { .Ok(ends) => (ends.before.clone(), ends.after.clone()), .Err(_) => (part.clone(), "") }
+        let value: Option<str> = if name == "user.home" { .Some(home.clone()) } else if (try std.text.strip_prefix(name, "env.")) is .Ok(variable) { std.sys.Env.var(variable) } else { .None }
+        let .Some(known) = value else { fail problem("$file: can't fill in $name in $folder") }
+        out.push("$known$rest")
+    }
+    out
+}
+
+/// A file in a Maven repository.
+pub struct Artifact { group: str, name: str, version: str, classifier: str, extension: str }
+
+/// Reads one written as in Gradle: `group:name:version`, then an optional `:classifier` and an optional
+/// `@extension` when it isn't a jar.
+pub fn Artifact.parse(coordinate: str) -> Artifact fails { Problem } {
+    let ends = coordinate.split("@")
+    let parts = ends[0].split(":")
+    if ends.len() > 2 || parts.len() < 3 || parts.len() > 4 { fail problem("$coordinate should look like group:name:version, with :classifier or @extension after it if needed") }
+    Artifact {
+        group: parts[0].clone(), name: parts[1].clone(), version: parts[2].clone(),
+        classifier: if parts.len() == 4 { parts[3].clone() } else { "" }, extension: if ends.len() == 2 { ends[1].clone() } else { "jar" },
+    }
+}
+
+/// Its file name. A build of a snapshot has its own version in there.
+pub fn Artifact.file(a: Artifact, version: str) -> str {
+    let classifier = if a.classifier == "" { "" } else { "-${a.classifier}" }
+    "${a.name}-$version$classifier.${a.extension}"
+}
+
+priv fn artifact_path(coordinate: str) -> str fails { Problem } {
+    let a = Artifact.parse(coordinate)?
+    "${a.group.replace(".", "/")}/${a.name}/${a.version}/${a.file(a.version)}"
+}
+
+/// Something from one of a project's repositories. The URL of a local file is `mavenLocal/` and its path.
+pub struct Found { pub url: str, pub repository: str, pub bytes: Vec<u8> }
+
+priv fn not_found(what: str, repositories: [str]) -> Problem {
+    problem("$what isn't in any of these repositories:\n${std.text.join([url.clone() for url in repositories], "\n")}")
+}
+
+/// Downloads a path from the first repository that has it. Like Gradle, it only moves on when a
+/// repository doesn't have it, not when one is broken.
+priv fn find_path(repositories: [str], path: str) -> Found needs { Machine } fails { Problem } {
+    for repository in repositories {
+        if repository == MAVEN_LOCAL {
+            let file = "${maven_local()?}/$path"
+            if exists(file) { return Found { url: "$MAVEN_LOCAL/$path", repository: repository.clone(), bytes: read_bytes(file)? } }
+            continue
+        }
+        let url = "${without_end(repository, "/")}/$path"
+        if download(url)? is .Some(bytes) { return Found { url, repository: without_end(repository, "/"), bytes } }
+    }
+    fail not_found(path, repositories)
+}
+
+priv fn find_artifact(repositories: [str], coordinate: str) -> Found needs { Machine } fails { Problem } {
+    find_path(repositories, artifact_path(coordinate)?)?
+}
+
+priv struct Element { name: str, text: str }
+
+/// Every element of an XML file, in the order they end, so the ones inside an element come before it.
+/// Only the innermost ones have their text.
+priv fn elements(text: str, file: str) -> Vec<Element> fails { Problem } {
+    let out: Vec<Element> = []
+    let scanner = xml.Scanner.new()
+    scanner.push(std.bytes.of_str(std.text.strip_prefix(text, "\u{FEFF}") ?? text))
+    scanner.finish()
+    let inside = ""
+    loop {
+        let step = scanner.next() catch { _ => fail problem("$file isn't valid XML") }
+        let .Token { token } = step else { return out }
+        match token.kind {
+            .StartTag => { inside = "" },
+            .Text => { inside.push(xml.decode(token.content(scanner.buffer()))) },
+            .Cdata => { inside.push(std.text.from_utf8(token.content(scanner.buffer()).to_vec()) ?? "") },
+            .EndTag => {
+                out.push(Element { name: std.text.from_utf8(token.local(scanner.buffer()).to_vec()) ?? "", text: inside.trim() })
+                inside = ""
+            },
+            _ => {},
+        }
+    }
+}
+
+/// A remote snapshot that was found, or that wasn't there if `url` is empty.
+@derive(std.Json)
+priv struct SeenSnapshot { checked: i64, url: str, sha256: str }
+
+/// The current file of a snapshot version, from the first repository that has it. A local one is
+/// read every time. If none has it, the remote ones are all asked again, since it may be published by now.
+priv fn find_snapshot(store: Store, name: str) -> Remote needs { Machine } fails { Problem } {
+    let path = artifact_path(name)?
+    for ask_again in [false, true] {
+        for repository in store.repositories {
+            if repository == MAVEN_LOCAL {
+                let file = "${maven_local()?}/$path"
+                if exists(file) { return store.keep(file)? }
+                continue
+            }
+            if remote_snapshot(store, without_end(repository, "/"), name, path, ask_again)? is .Some(found) { return found }
+        }
+    }
+    fail not_found(name, store.repositories)
+}
+
+priv fn remote_snapshot(store: Store, repository: str, name: str, path: str, ask_again: bool) -> Option<Remote> needs { Machine } fails { Problem } {
+    let record = "${store.root}/snapshots/${sha256_hex(std.bytes.of_str("$repository/$path"))[0..32]}.json"
+    let now = now_seconds()
+    // The build it was last time, if that's still here.
+    let known: Option<Remote> = .None
+    if exists(record) {
+        let text = read_text(record)?
+        let last = std.json.decode<SeenSnapshot>(text) catch { e => fail problem("$record: ${e.format()}") }
+        let recent = !ask_again && now - last.checked < store.snapshot_seconds
+        if last.url == "" {
+            if recent { return .None }
+        } else {
+            let file = Remote { url: last.url.clone(), algorithm: .Sha256, hash: last.sha256.clone() }
+            if exists(store.path_of(file)) {
+                if recent { return .Some(file) }
+                known = .Some(file)
+            }
+        }
+    }
+    let found: Option<Remote> = .None
+    if download("$repository/${parent_of(path)}/maven-metadata.xml")? is .Some(bytes) {
+        let metadata = std.text.from_utf8(bytes) catch { _ => fail problem("the metadata of $name in $repository isn't text") }
+        if newest_build(metadata, name)? is .Some(build) {
+            let file = Artifact.parse(name)?.file(build)
+            let url = "$repository/${parent_of(path)}/$file"
+            if known is .Some(same) && same.url == url { found = .Some(same.clone()) } else {
+                say("Downloading $file")
+                let .Some(content) = download(url)? else { fail problem("$url is in the metadata of $name, but isn't there") }
+                found = .Some(store.add(url, content)?)
+            }
+        }
+    }
+    let seen = if found is .Some(file) { SeenSnapshot { checked: now, url: file.url.clone(), sha256: file.hash.clone() } } else { SeenSnapshot { checked: now, url: "", sha256: "" } }
+    write_file(record, std.bytes.of_str(std.json.encode(seen)))?
+    found
+}
+
+/// The version of the newest build in a snapshot's `maven-metadata.xml`, such as `1.0-20261226.120000-3`.
+priv fn newest_build(metadata: str, name: str) -> Option<str> fails { Problem } {
+    let wanted = Artifact.parse(name)?
+    let build: Map<str, str> = Map.new()
+    for element in elements(metadata, "the metadata of $name")? {
+        if element.name != "snapshotVersion" {
+            build.insert(element.name.clone(), element.text.clone())
+            continue
+        }
+        if (build.get("extension") ?? "") == wanted.extension && (build.get("classifier") ?? "") == wanted.classifier {
+            let value = build.get("value") ?? ""
+            if value != "" { return .Some(value) }
+        }
+        build = Map.new()
+    }
+    .None
+}

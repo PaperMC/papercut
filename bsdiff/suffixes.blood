@@ -1,0 +1,103 @@
+namespace bsdiff.bzip2
+
+priv const NONE: u32 = 4294967295
+
+/// The positions of all suffixes of `text` in sorted order, by induced sorting (SA-IS), which takes
+/// linear time. Every value in `text` is at most `upper`.
+priv fn sorted_suffixes(text: [u32], upper: u64) -> Vec<u32> {
+    let n = text.len()
+    if n == 0 { return [] }
+    if n == 1 { return [0u32] }
+    // Suffixes that are smaller than the one after them
+    let small: Vec<bool> = Vec.filled(n, false)
+    let i = n - 1
+    while i > 0 {
+        i -= 1
+        small[i] = if text[i] == text[i + 1] { small[i + 1] } else { text[i] < text[i + 1] }
+    }
+    let large_starts: Vec<u32> = Vec.filled(upper + 2, 0)
+    let small_starts: Vec<u32> = Vec.filled(upper + 2, 0)
+    for at in 0..n {
+        let c = text[at].to_u64()
+        if small[at] { large_starts[c + 1] += 1 } else { small_starts[c] += 1 }
+    }
+    for c in 0..=upper {
+        small_starts[c] += large_starts[c]
+        large_starts[c + 1] += small_starts[c]
+    }
+    // Where a run of small suffixes starts
+    let starts: Vec<u32> = []
+    let order: Vec<u32> = Vec.filled(n + 1, NONE)
+    for at in 1..n {
+        if !small[at - 1] && small[at] {
+            order[at] = starts.len().to_u32()
+            starts.push(at.to_u32())
+        }
+    }
+    let sorted: Vec<u32> = Vec.filled(n, NONE)
+    induce(text, small, large_starts, small_starts, starts, mut sorted)
+    let count = starts.len()
+    if count == 0 { return sorted }
+
+    let by_piece: Vec<u32> = Vec.with_capacity(count)
+    for at in sorted { if order[at.to_u64()] != NONE { by_piece.push(at) } }
+    let names: Vec<u32> = Vec.filled(count, 0)
+    let name: u32 = 0
+    for k in 1..count {
+        let left = by_piece[k - 1].to_u64()
+        let right = by_piece[k].to_u64()
+        if !same_piece(text, starts, left, order[left].to_u64(), right, order[right].to_u64()) { name += 1 }
+        names[order[right].to_u64()] = name
+    }
+    let ranks = sorted_suffixes(names, name.to_u64())
+    for k in 0..count { by_piece[k] = starts[ranks[k].to_u64()] }
+    induce(text, small, large_starts, small_starts, by_piece, mut sorted)
+    sorted
+}
+
+priv fn same_piece(text: [u32], starts: [u32], left: u64, left_order: u64, right: u64, right_order: u64) -> bool {
+    let n = text.len()
+    let left_end = if left_order + 1 < starts.len() { starts[left_order + 1].to_u64() } else { n }
+    let right_end = if right_order + 1 < starts.len() { starts[right_order + 1].to_u64() } else { n }
+    let size = left_end - left
+    if size != right_end - right || left_end == n || right_end == n { return false }
+    for k in 0..=size { if text[left + k] != text[right + k] { return false } }
+    true
+}
+
+/// Puts `starts` in place, and sorts everything else by what comes after it.
+priv fn induce(text: [u32], small: [bool], large_starts: Vec<u32>, small_starts: Vec<u32>, starts: [u32], mut sorted: [u32]) {
+    let n = text.len()
+    for i in 0..n { sorted[i] = NONE }
+    let next = small_starts.clone()
+    for at in starts {
+        let c = text[at.to_u64()].to_u64()
+        sorted[next[c].to_u64()] = at
+        next[c] += 1
+    }
+    next = large_starts.clone()
+    let last = text[n - 1].to_u64()
+    sorted[next[last].to_u64()] = (n - 1).to_u32()
+    next[last] += 1
+    for i in 0..n {
+        let at = sorted[i]
+        if at == NONE || at == 0 { continue }
+        let before = at.to_u64() - 1
+        if small[before] { continue }
+        let c = text[before].to_u64()
+        sorted[next[c].to_u64()] = before.to_u32()
+        next[c] += 1
+    }
+    next = large_starts.clone()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let at = sorted[i]
+        if at == NONE || at == 0 { continue }
+        let before = at.to_u64() - 1
+        if !small[before] { continue }
+        let c = text[before].to_u64() + 1
+        next[c] -= 1
+        sorted[next[c].to_u64()] = before.to_u32()
+    }
+}

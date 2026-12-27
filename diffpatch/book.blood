@@ -1,0 +1,51 @@
+namespace diffpatch
+
+/// Gives every distinct line a number, so comparing two lines is comparing two integers. A file and
+/// its patch share one book. It only refers to their text, so nothing is copied.
+pub struct Book {
+    /// A line's number is its position here.
+    priv lines: Map<Text, ()>
+}
+
+@derive(Copy)
+priv struct Text { text: view str }
+
+impl Eq for Text { fn eq(a: Text, b: Text) -> bool { a.text == b.text } }
+impl Hash for Text { fn hash(t: Text) -> u64 { std.Hash.hash(t.text) } }
+
+pub fn Book.new() -> Book {
+    Book { lines: Map.new() }
+}
+
+pub fn Book.line(mut b: Book, text: view str) -> u32 {
+    b.lines.put(Text { text }, ()).to_u32()
+}
+
+pub fn Book.text(b: Book, line: u32) -> view str {
+    b.lines.keys_view()[line.to_u64()].text
+}
+
+pub fn Book.len(b: Book) -> u64 { b.lines.len() }
+
+/// Splits `text` into lines. A final newline ends the last line instead of starting an empty one.
+pub fn Book.read(mut b: Book, text: view str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        out.push(b.line(text[start..end]))
+    }
+    out
+}
+
+/// Joins `lines` back into a file. An empty file stays empty.
+pub fn Book.write(b: Book, lines: [u32], final_newline: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_str(b.text(lines[i]))
+    }
+    if final_newline && lines.len() > 0 { out.push_byte('\n') }
+    out
+}

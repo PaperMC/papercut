@@ -1,0 +1,49 @@
+namespace papercut
+
+/// Everything needed to turn a Minecraft version into source.
+pub struct Recipe {
+    /// `server` or `client`.
+    pub side: str
+    pub codebook: Remote
+    pub codebook_args: Vec<str>
+    pub constants: Remote
+    pub decompiler: Remote
+    pub decompiler_args: Vec<str>
+    /// What the source needs to compile, on top of Minecraft's own libraries.
+    pub compile_libraries: Vec<Remote>
+    /// Patches that make the decompiled source compile, or nothing for mache itself.
+    pub patches: str
+    /// Changes when mache's patches do.
+    pub key: str
+}
+
+/// Reads the recipe and pins everything in it. It comes from the project's mache, or for mache itself, from
+/// its own settings.
+priv fn read_recipe(store: Store, mut pins: Pins, mc: Minecraft) -> Recipe needs { Machine } fails { Problem } {
+    let folder = match mc.mache {
+        .Some(.Published(name)) => unpack_mache(store, pins.artifact(store, "$name@zip")?)?.dir.clone(),
+        .Some(.Folder(path)) => path.clone(),
+        .None => "",
+    }
+    if folder == "" { return pin_recipe(store, mut pins, Mache.of(mc), mc.side)? }
+
+    let mache = Mache.open(folder)?
+    pins.follow("$folder/papercut.lock")?
+    let recipe = pin_recipe(store, mut pins, mache, mc.side)?
+    recipe.patches = mache.patches.clone()
+    recipe.key = folder_hash(mache.patches)?
+    recipe
+}
+
+priv fn pin_recipe(store: Store, mut pins: Pins, mache: Mache, side: str) -> Recipe needs { Machine } fails { Problem } {
+    pins.version(mache.manifest_url, mache.minecraft)?
+    let recipe = Recipe {
+        side: side.clone(),
+        codebook: pins.artifact(store, mache.codebook)?, codebook_args: mache.codebook_args.clone(),
+        constants: pins.artifact(store, mache.constants)?,
+        decompiler: pins.artifact(store, mache.decompiler)?, decompiler_args: mache.decompiler_args.clone(),
+        compile_libraries: [], patches: "", key: "",
+    }
+    for name in mache.dependencies.for_compiling() { recipe.compile_libraries.push(pins.artifact(store, name)?) }
+    recipe
+}

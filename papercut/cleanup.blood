@@ -1,0 +1,100 @@
+namespace papercut
+
+/// An entry in the store. Each one can be removed without the others.
+pub struct Kept { path: str, used: i64, size: u64 = 0 }
+
+priv const UNUSED_SECONDS: i64 = 31 * DAY_SECONDS
+
+/// The size the store is cut down to, if removing unused entries isn't enough.
+priv const STORE_LIMIT: u64 = 10 * 1024 * 1024 * 1024
+
+/// Entries used this recently stay, because another papercut could still be reading them.
+priv const IN_USE_SECONDS: i64 = DAY_SECONDS
+
+priv const KEPT_FOLDERS: [str; 5] = ["steps", "downloads", "git", "bundles", "snapshots"]
+
+/// Marks an entry as used, by setting its modification time to now.
+priv fn mark_used(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let age = now_seconds() - (last_change(path) ?? 0)
+    // Once an hour is enough. A read-only store is never cleaned up, so failing here is fine.
+    if age > DAY_SECONDS / 24 { std.sys.Fs.set_times(path, .Omit, .Now) ?? () }
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv fn last_change(path: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(stat.modified.ns / 1_000_000_000)
+}
+
+/// Removes unused entries, at most once a day.
+pub fn Store.clean_up(store: Store) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Problem } {
+    if !exists(store.root) { return }
+    let now = now_seconds()
+    let stamp = "${store.root}/cleaned"
+    if !is_due(stamp, now) { return }
+    let lock = store.lock("cleanup")?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Another papercut may have done it while this waited for the lock.
+    if !is_due(stamp, now) { return }
+    write_file(stamp, [])?
+
+    let all: Vec<Kept> = []
+    for folder in KEPT_FOLDERS { all.append_move(kept_in("${store.root}/$folder")?) }
+    // What can't be removed, such as an open file on Windows, waits until the next time.
+    for one in to_remove(all, now) { store.drop(one.path) ?? () }
+    // Temporary folders of a papercut that was stopped
+    for one in kept_in("${store.root}/tmp")? { if now - one.used > IN_USE_SECONDS { remove(one.path) ?? () } }
+}
+
+priv fn is_due(stamp: str, now: i64) -> bool needs { std.sys.Fs } { now - (last_change(stamp) ?? 0) >= DAY_SECONDS }
+
+/// Moves the entry away before deleting it, so no other papercut finds half of it.
+priv fn Store.drop(store: Store, path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let work = store.scratch("removed")?
+    defer discard(work)
+    move_to(path, "$work/${leaf(path)}")?
+}
+
+/// Removes the versions `papercutw` downloaded to `versions` that weren't used for a while, but never
+/// the one at `running`.
+priv fn clean_up_versions(versions: str, running: str) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Problem } {
+    if !exists(versions) { return }
+    let own = parent_of(running)
+    if absolute(parent_of(own))? == absolute(versions)? { mark_used(own) }
+    let now = now_seconds()
+    for one in kept_in(versions)? { if now - one.used > UNUSED_SECONDS { remove(one.path) ?? () } }
+}
+
+priv fn kept_in(dir: str) -> Vec<Kept> needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    if !exists(dir) { return [] }
+    let entries = std.sys.Fs.list(dir) catch { e => fail problem("can't list $dir: ${reason(e)}") }
+    let paths = ["$dir/${entry.name}" for entry in entries]
+    std.tasks.par_map_dynamic(paths, 1) { path => Kept { path: path.clone(), used: last_change(path) ?? 0, size: size_of(path) } }
+}
+
+/// The size of a file or folder in bytes. Files that can't be read don't count.
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    if stat.kind != .Dir { return stat.len }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 0 }
+    let size: u64 = 0
+    for entry in entries { size += size_of("$path/${entry.name}") }
+    size
+}
+
+/// Every entry unused for too long, then the ones unused the longest until the rest fits.
+priv fn to_remove(all: [Kept], now: i64) -> Vec<Kept> {
+    let oldest_first = all.to_vec()
+    oldest_first.sort_by_key({ one => one.used })
+    let size: u64 = 0
+    for one in oldest_first { size += one.size }
+    let out: Vec<Kept> = []
+    for one in oldest_first {
+        let age = now - one.used
+        if age <= IN_USE_SECONDS || (age <= UNUSED_SECONDS && size <= STORE_LIMIT) { break }
+        size -= one.size
+        out.push(one.clone())
+    }
+    out
+}

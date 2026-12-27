@@ -1,0 +1,174 @@
+namespace diffpatch
+
+@derive(Copy, Eq)
+pub struct Span { start: u64, end: u64 }
+
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+/// Where a hunk's lines were found. `lines[i]` is the file line for old line `i`, or nothing if the file
+/// doesn't have it anymore.
+priv struct Match {
+    lines: Vec<Option<u64>>
+    /// 1 is a perfect match. Differences and distance from the expected place lower it.
+    score: f32
+}
+
+/// How many extra file lines may sit between two of the hunk's lines.
+priv const MAX_SKIP: u64 = 5
+/// One column for each number of skipped lines, from 0 to `MAX_SKIP`.
+priv const COLUMNS: u64 = MAX_SKIP + 1
+/// What it costs to skip a file line. A perfectly matching line is worth 1.
+priv const SKIP_COST: f32 = 0.5f32
+
+/// Finds the lines that look most like `want`, searching outwards from `from` and only inside
+/// `ranges`, which are in order.
+priv fn best_match(book: Book, mut words: Words, want: [u32], file: [u32], ranges: [Span], from: i64, min_score: f32) -> Option<Match> {
+    if want.is_empty() || ranges.is_empty() { return .None }
+    let below = Placement.new(want.len())
+    let above = Placement.new(want.len())
+    let best = Match { lines: [], score: min_score }
+    // Each line further away costs a little. The first tenth of the search is free, so a good match
+    // that is slightly off beats a poor one in exactly the right place.
+    let step: f32 = 1.0f32 / (10 * far_offset(want.len(), file.len())).to_f32()
+    let cost: f32 = -0.1f32
+    let distance: i64 = 0
+    let first = 0i64 - MAX_SKIP.to_i64()
+    let last = file.len().to_i64() - want.len().to_i64()
+    while best.score <= 1.0f32 - cost && (from + distance <= last || from - distance >= first) {
+        below.try_at(book, mut words, want, file, ranges, from + distance, cost, mut best)
+        if distance > 0 { above.try_at(book, mut words, want, file, ranges, from - distance, cost, mut best) }
+        distance += 1
+        cost += step
+    }
+    if best.lines.is_empty() { .None } else { .Some(move best) }
+}
+
+/// How far a hunk can move before it is worth a warning.
+priv fn far_offset(hunk_lines: u64, file_lines: u64) -> u64 {
+    std.num.max(hunk_lines * 10, file_lines / 10)
+}
+
+/// Compares a hunk to the file at one position after another. Row `i` is a line of the hunk, and column
+/// `j` means that `j` file lines were skipped before it.
+priv struct Placement {
+    rows: u64
+    /// How similar the hunk's lines and the file's are. Moving one line down the file only needs one new
+    /// column, so column `j` is stored at `(at + j) % COLUMNS`. `holds` has the file line each one is for.
+    alike: Vec<f32>
+    holds: Vec<Option<i64>>
+    /// The sum of each column. No path can score more than all columns together.
+    totals: Vec<f64>
+    /// The best total score from this line to the end of the hunk. There's one more row, with zeros.
+    sums: Vec<f32>
+}
+
+priv fn Placement.new(rows: u64) -> Placement {
+    Placement {
+        rows,
+        alike: Vec.filled(rows * COLUMNS, 0.0f32),
+        holds: Vec.filled(COLUMNS, .None),
+        totals: Vec.filled(COLUMNS, 0.0),
+        sums: Vec.filled((rows + 1) * COLUMNS, 0.0f32),
+    }
+}
+
+/// Scores the hunk with its first line at `at`, or up to `MAX_SKIP` lines below.
+priv fn Placement.try_at(mut p: Placement, book: Book, mut words: Words, want: [u32], file: [u32], ranges: [Span], at: i64, cost: f32, mut best: Match) {
+    let end = at + p.rows.to_i64()
+    let k = std.slice.partition_point(ranges, { range => range.end.to_i64() < end })
+    while k < ranges.len() && ranges[k].start.to_i64() <= at + MAX_SKIP.to_i64() {
+        p.move_to(book, mut words, want, file, at)
+        // Skips positions that can't beat the best match. The extra 1% is for rounding errors.
+        let most: f64 = 0.0
+        for total in p.totals { most += total }
+        if most * 1.01 / p.rows.to_f64() <= best.score.to_f64() { return }
+        let score = p.solve(ranges[k], at) / p.rows.to_f32()
+        if cost > 0.0f32 { score -= cost }
+        if score > best.score {
+            best.score = score
+            best.lines = p.path(ranges[k], at)
+        }
+        k += 1
+    }
+}
+
+/// Fills in the columns that the last position didn't have.
+priv fn Placement.move_to(mut p: Placement, book: Book, mut words: Words, want: [u32], file: [u32], at: i64) {
+    for j in 0..COLUMNS {
+        let first = at + j.to_i64()
+        let column = column_of(first)
+        if p.holds[column] == .Some(first) { continue }
+        p.holds[column] = .Some(first)
+        let total: f64 = 0.0
+        for i in 0..p.rows {
+            let line = first + i.to_i64()
+            let alike = if line >= 0 && line < file.len().to_i64() { words.likeness(book, want[i], file[line.to_u64()]) } else { 0.0f32 }
+            p.alike[i * COLUMNS + column] = alike
+            total += alike.to_f64()
+        }
+        p.totals[column] = total
+    }
+}
+
+priv fn column_of(line: i64) -> u64 { (line + COLUMNS.to_i64()).to_u64() % COLUMNS }
+
+/// The best total score. Between two lines of the hunk, skipping file lines moves to a higher column, and
+/// skipping hunk lines moves to a lower one.
+priv fn Placement.solve(mut p: Placement, range: Span, at: i64) -> f32 {
+    let i = p.rows
+    // The best of the paths that skip hunk lines to get to column `j`.
+    let dropped: [f32; 6] = [0.0f32; 6]
+    while i > 0 {
+        i -= 1
+        let skipped: f32 = 0.0f32
+        let j = COLUMNS
+        while j > 0 {
+            j -= 1
+            let below = p.sums[(i + 1) * COLUMNS + j]
+            skipped = std.num.max(below, skipped - SKIP_COST)
+            dropped[j] = if j > 0 { std.num.max(below, dropped[j - 1]) } else { below }
+            p.sums[i * COLUMNS + j] = std.num.max(skipped, dropped[j]) + p.alike_at(range, i, at + j.to_i64())
+        }
+    }
+    let best = p.sums[0]
+    for j in 1..COLUMNS { best = std.num.max(best, p.sums[j]) }
+    best
+}
+
+priv fn Placement.alike_at(p: Placement, range: Span, row: u64, first: i64) -> f32 {
+    let line = first + row.to_i64()
+    if line < range.start.to_i64() || line >= range.end.to_i64() { return 0.0f32 }
+    p.alike[row * COLUMNS + column_of(first)]
+}
+
+/// The lines on the best path, from the sums that [[Placement.solve]] filled in.
+priv fn Placement.path(p: Placement, range: Span, at: i64) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = Vec.filled(p.rows, .None)
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in 1..COLUMNS { if p.sums[k] > p.sums[j] { j = k } }
+    loop {
+        let line = at + (i + j).to_i64()
+        if line >= range.start.to_i64() && line < range.end.to_i64() { out[i] = .Some(line.to_u64()) }
+
+        let most: f32 = 0.0f32
+        let next = Spot { row: p.rows, column: 0 }
+        for k in 0..COLUMNS {
+            let row = if k >= j { i + 1 } else { i + 1 + j - k }
+            if row >= p.rows { continue }
+            let rest = p.sums[row * COLUMNS + k]
+            if k > j { rest -= SKIP_COST * (k - j).to_f32() }
+            if rest > most {
+                most = rest
+                next = Spot { row, column: k }
+            }
+        }
+        if next.row == p.rows { break }
+        i = next.row
+        j = next.column
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Spot { row: u64, column: u64 }

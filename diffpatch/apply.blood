@@ -1,0 +1,207 @@
+namespace diffpatch
+
+/// How a hunk may differ from the file. Each mode also allows the ones before it.
+@derive(Copy, Eq, Ord, Show)
+pub enum Mode {
+    /// The lines are exactly where the header says, after the hunks before it.
+    Exact
+    /// The same lines, except for `public`, `protected`, `private` or `final`.
+    Access
+    /// The exact lines, somewhere else in the file.
+    Offset
+    /// The most similar lines nearby.
+    Fuzzy
+}
+
+@derive(Copy)
+pub struct Options {
+    pub mode: Mode = .Offset
+    /// The lowest score a fuzzy match may have, from 0 to 1.
+    pub min_score: f32 = 0.5f32
+}
+
+/// What happened to one hunk. `by` is how many lines it moved, and `far` marks a move that is
+/// large enough to check by hand.
+@derive(Copy)
+pub enum Outcome {
+    Exact
+    Access
+    Offset { by: i64, far: bool }
+    Fuzzy { by: i64, far: bool, score: f32 }
+    Rejected
+}
+
+pub struct Applied {
+    pub lines: Vec<u32>
+    /// One for each hunk, in order.
+    pub outcomes: Vec<Outcome>
+}
+
+pub fn Applied.is_clean(a: Applied) -> bool {
+    !a.outcomes.any { outcome => outcome is .Rejected }
+}
+
+/// Applies every hunk that fits to `lines`. A hunk that doesn't fit is rejected and changes nothing.
+pub fn Patch.apply(patch: Patch, book: Book, move lines: Vec<u32>, options: Options) -> Applied {
+    let work = Work { lines: move lines, changed: [], changed_end: 0, shift: 0, words: Words.new() }
+    let outcomes: Vec<Outcome> = []
+    for hunk in patch.hunks {
+        outcomes.push(work.apply(book, hunk, options))
+    }
+    Applied { lines: move work.lines, outcomes: move outcomes }
+}
+
+priv struct Work {
+    lines: Vec<u32>
+    /// The parts of the file that earlier hunks changed. Later hunks can't be placed inside them.
+    changed: Vec<Span>
+    /// The end of the last changed part. Hunks are mostly in order, so checking this is usually enough.
+    changed_end: u64
+    /// How far the last hunk moved from its header. The next one is tried there first, so after lines were
+    /// added at the top of a file, only the first hunk has to search.
+    shift: i64
+    words: Words
+}
+
+priv fn Work.apply(mut w: Work, book: Book, hunk: Hunk, options: Options) -> Outcome {
+    let want = hunk.old_lines()
+    let at = hunk.new_start.to_i64() + w.shift
+    if w.matches(want, at) {
+        w.land(hunk, hunk.lines, at.to_u64())
+        return .Exact
+    }
+    if options.mode >= .Access && w.has(want.len(), at) && w.is_free(want.len(), at.to_u64()) {
+        if w.words.only_access_differs(book, want, w.lines[at.to_u64()..at.to_u64() + want.len()]) {
+            let found: Vec<Option<u64>> = Vec.from_fn(want.len()) { i => .Some(at.to_u64() + i) }
+            w.land(hunk, adjusted(hunk.lines, found, w.lines), at.to_u64())
+            return .Access
+        }
+    }
+    let far = far_offset(want.len(), w.lines.len())
+    if options.mode >= .Offset && w.nearest(want, at) is .Some(found) {
+        w.land(hunk, hunk.lines, found)
+        let by = found.to_i64() - at
+        return .Offset { by, far: by.abs() > far.to_i64() }
+    }
+    if options.mode >= .Fuzzy {
+        // A hunk past the end of the file starts its search at the end.
+        let from = std.num.min(at, w.lines.len().to_i64() - want.len().to_i64())
+        let found = best_match(book, mut w.words, want, w.lines, w.unchanged(), from, options.min_score)
+        if found is .Some(m) {
+            // The first lines of the hunk may be gone from the file.
+            let start: u64 = 0
+            for line in m.lines {
+                if line is .Some(l) {
+                    start = l
+                    break
+                }
+            }
+            w.land(hunk, adjusted(hunk.lines, m.lines, w.lines), start)
+            let by = start.to_i64() - from
+            return .Fuzzy { by, far: by.abs() > far.to_i64(), score: m.score }
+        }
+    }
+    let n = hunk.counts()
+    w.shift -= n.new.to_i64() - n.old.to_i64()
+    .Rejected
+}
+
+/// Whether the file has `count` lines at `at`.
+priv fn Work.has(w: Work, count: u64, at: i64) -> bool { at >= 0 && at.to_u64() + count <= w.lines.len() }
+
+/// Whether these lines aren't completely inside a part that an earlier hunk changed.
+priv fn Work.is_free(w: Work, count: u64, at: u64) -> bool {
+    at >= w.changed_end || !w.changed.any { c => at >= c.start && at + count <= c.end && at < c.end }
+}
+
+priv fn Work.matches(w: Work, want: [u32], at: i64) -> bool {
+    if !w.has(want.len(), at) { return false }
+    let start = at.to_u64()
+    w.lines[start..start + want.len()] == want && w.is_free(want.len(), start)
+}
+
+/// The closest place to `at` that has exactly these lines. The earlier one wins a tie.
+priv fn Work.nearest(w: Work, want: [u32], at: i64) -> Option<u64> {
+    if want.is_empty() || want.len() > w.lines.len() { return .None }
+    let from = std.num.clamp(at, 0, w.lines.len().to_i64() - 1)
+    let start = from
+    while start >= 0 && !w.matches(want, start) { start -= 1 }
+    // A match further down only counts if it's closer.
+    let end = if start < 0 { w.lines.len().to_i64() } else { from + (from - start) }
+    for below in from + 1..end { if w.matches(want, below) { return .Some(below.to_u64()) } }
+    if start < 0 { .None } else { .Some(start.to_u64()) }
+}
+
+/// The parts of the file that no hunk has changed yet, in order.
+priv fn Work.unchanged(w: Work) -> Vec<Span> {
+    let changed = w.changed.clone()
+    changed.sort_by { a, b => a.start.cmp(b.start) }
+    let out: Vec<Span> = []
+    let start: u64 = 0
+    for c in changed {
+        if c.start > start { out.push(Span { start, end: c.start }) }
+        start = std.num.max(start, c.end)
+    }
+    if w.lines.len() > start { out.push(Span { start, end: w.lines.len() }) }
+    out
+}
+
+/// Replaces the old lines at `at` with the new ones and records what changed. `lines` is the hunk's
+/// lines, adjusted to the file when the match wasn't exact.
+priv fn Work.land(mut w: Work, hunk: Hunk, lines: [Line], at: u64) {
+    let old: u64 = 0
+    let new: Vec<u32> = []
+    for line in lines {
+        if line.op != .Insert { old += 1 }
+        if line.op != .Delete { new.push(line.id) }
+    }
+
+    let rest = w.lines[at + old..w.lines.len()].to_vec()
+    w.lines.truncate(at)
+    w.lines.append_copy(new)
+    w.lines.append_copy(rest)
+
+    // Applying a hunk above an earlier one moves the earlier one's lines.
+    if at < w.changed_end {
+        w.changed_end = 0
+        for c in mut w.changed {
+            if c.start > at {
+                // This hunk can also remove lines that the earlier one added.
+                c.start = (c.start + new.len()).saturating_sub(old)
+                c.end = (c.end + new.len()).saturating_sub(old)
+            }
+            w.changed_end = std.num.max(w.changed_end, c.end)
+        }
+    }
+    let lead = next_change(lines, 0)
+    let tail: u64 = 0
+    while tail < lines.len() - lead && lines[lines.len() - 1 - tail].op == .Keep { tail += 1 }
+    w.changed.push(Span { start: at + lead, end: at + new.len() - tail })
+    w.changed_end = std.num.max(w.changed_end, at + new.len() - tail)
+    w.shift = at.to_i64() - hunk.new_start.to_i64()
+}
+
+/// Rewrites a hunk to fit the lines it was matched to: `found[i]` is the file line for old line `i`.
+/// Context takes the file's text, lines the file no longer has are dropped, and lines the hunk didn't
+/// know about are kept, or deleted when the lines on both sides of them are.
+priv fn adjusted(lines: [Line], found: [Option<u64>], file: [u32]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    // The index of the next old line
+    let i: u64 = 0
+    for at in 0..lines.len() {
+        let line = lines[at]
+        if i > 0 && i < found.len() && lines[at - 1].op != .Insert {
+            if found[i - 1] is .Some(before) && found[i] is .Some(here) {
+                let op: Op = if lines[at - 1].op == .Delete && line.op == .Delete { .Delete } else { .Keep }
+                for extra in before + 1..here { out.push(Line { op, id: file[extra] }) }
+            }
+        }
+        if line.op == .Insert {
+            out.push(line)
+            continue
+        }
+        if found[i] is .Some(here) { out.push(Line { op: line.op, id: file[here] }) }
+        i += 1
+    }
+    out
+}

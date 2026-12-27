@@ -1,0 +1,7 @@
+/// Line-based patches that still apply when the target has moved: exact, access, offset and fuzzy
+/// matching, and the diffs that produce them. Pure: no file access.
+/// Blood's `diff` package only applies patches where all the code around a hunk is the same.
+Package {
+    name: "diffpatch"
+    caps: []
+}

@@ -1,0 +1,73 @@
+namespace papercut
+
+/// The folder for files that papercut and Gradle write for each other on this machine.
+priv const LOCAL_FILES: str = "papercut/local"
+
+/// `gradle.json`, for mache's Gradle build. It has the settings with their defaults filled in, and
+/// Minecraft's libraries, which are only listed inside Mojang's files.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MacheBuild {
+    /// The hash of `papercut.json`. With `papercut`, it tells Gradle when this file is out of date.
+    config: str
+    papercut: str
+    minecraft: str
+    side: str
+    codebook: str
+    constants: str
+    decompiler: str
+    libraries: SideLibraries
+    dependencies: Dependencies
+    repositories: Vec<str>
+    /// The Java version Minecraft is made for.
+    java: i64
+    /// The client's assets, for running it.
+    assets: AssetIndex
+    patches: str
+}
+
+/// Minecraft's own libraries. mache is published for both sides.
+@derive(std.Json)
+priv struct SideLibraries { server: Vec<str>, client: Vec<str> }
+
+/// Writes what mache's Gradle build needs. That build also picks the JDK, so this has to come before anything
+/// that asks for one.
+priv fn write_for_gradle(config: Config, store: Store, version: LockedVersion) needs { Machine } fails { Problem } {
+    let mc = config.minecraft
+    let info = version_info(store, version)?
+    let build = MacheBuild {
+        config: sha256_hex(std.bytes.of_str(read_text(CONFIG)?)), papercut: full_version(),
+        minecraft: mc.version.clone(), side: mc.side.clone(),
+        codebook: mc.codebook.clone(), constants: mc.constants.clone(), decompiler: mc.decompiler.clone(),
+        libraries: SideLibraries { server: library_names(store, version, "server")?, client: library_names(store, version, "client")? }, dependencies: mc.dependencies.clone(), patches: mc.patches.sources.clone(),
+        repositories: config.downloads.repositories.clone(), java: info.java_version.major_version, assets: info.asset_index.clone(),
+    }
+    write_local("$LOCAL_FILES/$PUBLISHED_MACHE", pretty_json(Mache.of(mc)))?
+    write_local("$LOCAL_FILES/gradle.json", pretty_json(build))?
+}
+
+/// Writes a file in the local folder, which has its own `.gitignore`.
+priv fn write_local(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    write_file("$LOCAL_FILES/.gitignore", std.bytes.of_str("*\n"))?
+    write_file(path, std.bytes.of_str(text))?
+}
+
+/// Opens the project in the current folder without changing anything in it.
+priv fn open_for_gradle(user: User) -> World needs { Machine } fails { Problem } {
+    let config = Request.new([], DownloadArgs { refresh_dependencies: false }, user, diffpatch.Options {}).config()?
+    if is_mache(config) { fail problem("this is for projects that use mache, not for mache") }
+    open_world(Store.open_for(user, config)?, config)?
+}
+
+/// Mojang's server jar as it was downloaded, with the libraries packed inside.
+pub fn World.server_jar(world: World) -> str needs { Machine } fails { Problem } {
+    if world.recipe.side != "server" { fail problem("this project is for the client, so there's no server jar") }
+    let info = version_info(world.store, world.chain[0].pins.new.minecraft)?
+    world.store.fetch([info.downloads.server.remote()])?[0].clone()
+}
+
+/// Copies a file from the store to where Gradle wants it.
+priv fn copy_out(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    make_dir(parent_of(absolute(to)?))?
+    copy_file(from, to)?
+}

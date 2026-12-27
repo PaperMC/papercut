@@ -1,0 +1,133 @@
+namespace papercut
+
+/// The project as it was before a Minecraft update, with all its patches applied. 3-way merges use its
+/// files as their starting point.
+pub struct Before {
+    /// Has the tags `base` and `file`, and the branch `main` with all patches.
+    pub repo: str
+    pub key: str
+    pub patches: str
+    pub features: str
+}
+
+/// Puts the commits of the new Minecraft on top of the old one, so blame and history go back past the update.
+priv fn update_base(store: Store, old: Before, new: Base) -> Base needs { Machine } fails { Problem } {
+    let step = store.step("update", ["1", old.key.clone(), new.key.clone()]) { dir =>
+        let _ = git(dir, ["clone", "-q", new.repo.clone(), dir.clone()])?
+        let _ = git(dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", old.repo.clone(), "+refs/tags/Vanilla:refs/old/Vanilla"])?
+        let commits = git(dir, ["rev-list", "--reverse", "refs/heads/main"])?.trim().lines()
+        let parent = git(dir, ["rev-parse", "refs/old/Vanilla^{commit}"])?.trim()
+        let moved: Map<str, str> = Map.new()
+        // The old history already has the first commit, which is empty. With the same Minecraft, as
+        // when a fork only updates its upstream, it also has the second one.
+        let first: u64 = if commits[1] == parent { 2 } else { 1 }
+        for i in first..commits.len() {
+            let text = git(dir, ["cat-file", "commit", commits[i].clone()])?
+            write_file("$dir/.git/moved", std.bytes.of_str(text.replace("\nparent ${commits[i - 1]}\n", "\nparent $parent\n")))?
+            parent = git(dir, ["hash-object", "-t", "commit", "-w", absolute("$dir/.git/moved")?])?.trim()
+            moved.insert(commits[i].clone(), parent.clone())
+        }
+        remove("$dir/.git/moved")?
+        for name in git(dir, ["tag", "--list"])?.trim().lines() {
+            let commit = git(dir, ["rev-parse", "refs/tags/$name^{commit}"])?.trim()
+            let to = moved.get(commit) ?? ""
+            if to != "" { let _ = git(dir, ["tag", "-f", name.clone(), to.clone()])? }
+        }
+        let _ = git(dir, ["update-ref", "refs/heads/main", parent])?
+    }?
+    step.base()
+}
+
+/// Tries each file patch with `git apply --3way`. If a patch fails, its file stays as it was, and the
+/// whole patch moves to the rejects. Feature patches aren't touched.
+pub fn Checkout.apply_or_move(c: Checkout, base: Base, old: Option<Before>) needs { Machine } fails { Problem } {
+    if old is .None {
+        for file in files_under(c.patches)? {
+            if file.ends_with(".patch") && !read_text("${c.patches}/$file")?.contains("\nindex ") { fail problem("apply-or-move needs updatingFrom in $CONFIG, because ${c.patches}/$file isn't in Git's format") }
+        }
+    }
+    c.start(base, old)?
+    if old is .Some(o) { c.write_old_patches(o)? }
+    let waiting: Vec<Waiting> = []
+    for file in files_under(c.patches)? {
+        if !file.ends_with(".patch") { continue }
+        let patch = "${c.patches}/$file"
+        // Patches in DiffPatch's format don't name the blobs a 3-way merge needs. If a patch hasn't
+        // changed since the old version, the one written from the old commits has them.
+        let with_blobs = "${c.dir}/.git/old-patches/$file"
+        if old is .Some(o) && exists(with_blobs) && exists("${o.patches}/$file") {
+            let text = read_text(patch)?
+            if !text.contains("\nindex ") && text == read_text("${o.patches}/$file")? { patch = with_blobs }
+        }
+        waiting.push(Waiting { file: file.clone(), patch: absolute(patch)? })
+    }
+    // Every patch is for a different file, so they can run in parallel.
+    let variables = with_variables([])
+    let fits = map_each(waiting, 1) { one => try c.merge(one, variables) }?
+    let failed = [waiting[i].clone() for i in 0..waiting.len() if !fits[i]]
+    for one in failed {
+        write_file("${c.rejects}/${one.file}", read_bytes(one.patch)?)?
+        remove("${c.patches}/${one.file}")?
+    }
+    remove("${c.dir}/.git/old-patches")?
+    remove("${c.dir}/.git/merging")?
+    commit_files(c)?
+    c.record(Progress { head: c.head()? })?
+    say("${c.name}: applied ${waiting.len() - failed.len()} of ${waiting.len()} file patches")
+    if failed.len() > 0 { say("${c.name}: moved ${failed.len()} to ${c.rejects}") }
+}
+
+/// A file patch by its path in the patch folder, and where to read it.
+pub struct Waiting { file: str, patch: str }
+
+/// Applies a patch with a 3-way merge, and returns whether it fit. If not, its file stays as it was.
+/// Git locks the index, so each merge uses its own copy, and the repository's index doesn't change.
+pub fn Checkout.merge(c: Checkout, one: Waiting, variables: [str]) -> bool needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let index = "${absolute(c.dir)?}/.git/merging/${one.file}"
+    make_dir(parent_of(index))?
+    copy_file("${c.dir}/.git/index", index)?
+    defer discard(index)
+    let command = c.command(["-c", "rerere.enabled=false", "apply", "--3way", one.patch.clone()])
+    let env = variables.to_vec()
+    env.push("GIT_INDEX_FILE=$index")
+    command.env = .Some(env)
+    let out = start_and_wait(command)?
+    match out.status {
+        .Code(0) => return true,
+        .Code(1) => {},
+        _ => fail problem("failed to apply ${one.patch}:\n${out.stderr}"),
+    }
+    let source = without_end(one.file, ".patch")
+    if exists("${c.dir}/$source") { let _ = git(c.dir, ["checkout-index", "-q", "-f", "--", source])? }
+    false
+}
+
+/// Writes the old version's file patches in Git's format, which names the blobs a 3-way merge needs.
+pub fn Checkout.write_old_patches(c: Checkout, old: Before) needs { Machine } fails { Problem } {
+    let to = "${c.dir}/.git/old-patches"
+    remove(to)?
+    let all = run(plain_git(c.dir, ["diff", "--full-index", "--binary", "--no-color", "--no-ext-diff", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "refs/old/base", "refs/old/file"]), "make the old file patches")?
+    for (file, part) in diff_parts(all) {
+        write_file("$to/$file.patch", std.bytes.of_str("diff --git ${without_end(part, "\n")}\n"))?
+    }
+}
+
+/// The paths of the feature patches to apply. Patches that haven't changed since the old version are
+/// written again from the old commits, because the blob hashes in the saved ones can be out of date.
+pub fn Checkout.refresh_features(c: Checkout, old: Before, files: [str]) -> Vec<str> needs { Machine } fails { Problem } {
+    let to = "${c.dir}/.git/old-features"
+    remove(to)?
+    make_dir(to)?
+    let _ = run(plain_git(c.dir, ["format-patch", "-q", "--diff-algorithm=myers", "--zero-commit", "--full-index", "--binary", "--no-signature", "--no-stat", "-N", "-o", absolute(to)?, "refs/old/file..refs/old/main"]), "make the old feature patches")?
+    let fresh = feature_patches(to)?
+    let saved = feature_patches(old.features)?
+    let out: Vec<str> = []
+    for file in files {
+        let use = file.clone()
+        for i in 0..saved.len() {
+            if fresh.len() == saved.len() && leaf(saved[i]) == leaf(file) && read_text(saved[i])? == read_text(file)? { use = fresh[i].clone() }
+        }
+        out.push(use)
+    }
+    out
+}

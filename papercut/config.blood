@@ -1,0 +1,231 @@
+namespace papercut
+
+priv const VERSION_MANIFEST: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+priv const CONFIG: str = "papercut.json"
+
+/// What's in `papercut.json`. `schema/` describes it for editors, so a change here goes there too.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Config {
+    @std.Json(rename: "$$schema", omit_empty)
+    pub schema: str = ""
+    pub name: str
+    /// The project this one forks. Its Minecraft, mache and libraries are used here too.
+    pub upstream: Option<Upstream> = .None
+    pub downloads: Downloads = Downloads {}
+    /// The server for patch roulette, for all of this project's patches. Forks don't get it.
+    pub roulette: str = ""
+    /// The options for this project's patch sets that don't set their own.
+    pub patch_defaults: PatchOptions = PatchOptions {}
+    pub minecraft: Minecraft
+    pub upstream_dirs: Vec<UpstreamDir> = []
+    pub upstream_files: Vec<UpstreamFile> = []
+    /// The project's own last commit before an update to a new Minecraft version or upstream. Merges
+    /// get the old files from it. Only set while that's going on.
+    pub updating_from: str = ""
+}
+
+/// How to get files. Only the project in the current folder decides this, for its upstreams and mache
+/// too, so it isn't published.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Downloads {
+    /// The Maven repositories to look for mache, its tools, JST and patched libraries in, in order.
+    /// Required. `Config.finish` checks it, for a better message than a missing field gets.
+    pub repositories: Vec<str> = []
+    /// How long a snapshot from a remote repository is used before looking for a newer one.
+    pub cache_changing_modules_for: Period = Period { seconds: DAY_SECONDS }
+}
+
+/// Written like in Gradle, as `[10, "minutes"]`.
+@derive(Copy, Eq)
+pub struct Period { pub seconds: i64 }
+
+impl std.Json for Period {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let parts: Vec<std.json.Value> = [std.json.Value.from_i64(x.seconds), .Str("seconds")]
+        std.Json.to_json(parts, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let parts: Vec<std.json.Value> = if start < bytes.len() && bytes[start] == '[' { std.Json.from_json_at(bytes, mut at, depth)? } else { [] }
+        if parts.len() == 2 && parts[0].as_i64() is .Some(count) && parts[1].as_str() is .Some(unit) && count >= 0 {
+            let length: i64 = match unit { "seconds" => 1, "minutes" => 60, "hours" => 3600, "days" => DAY_SECONDS, _ => 0 }
+            if length > 0 && count <= std.i64.MAX / length { return Period { seconds: count * length } }
+        }
+        fail std.json.Bad { at: start, field: .None, expected: "a number and seconds, minutes, hours or days, like [10, \"minutes\"]", found: .Other }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a time", found: .Missing } }
+}
+
+/// A commit in a Git repository, or a folder on this machine as it is right now.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Upstream {
+    pub name: str
+    pub git: str = ""
+    pub commit: str = ""
+    pub path: str = ""
+    /// Only warn when this or a further upstream uses another version of papercut.
+    pub allow_different_papercut: bool = false
+}
+
+/// A folder of the upstream, with patches applied to it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct UpstreamDir { pub from: str, pub exclude: Vec<str> = [], pub patches: DirPatches, pub output: str }
+
+/// A single file of the upstream, with one patch applied to it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct UpstreamFile { pub from: str, pub patch: str, pub output: str }
+
+/// Minecraft's own sources and resources. They come either from a `mache` version, or from the
+/// recipe that mache itself is made of.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Minecraft {
+    /// `server` or `client`. The client has all of the server in it, with the same sources, so a
+    /// fork can put a server project on the client. Without one, it's the upstream's.
+    pub side: str = ""
+    pub mache: Option<MacheFrom> = .None
+
+    pub version: str = ""
+    /// Mojang's list of versions, or another one in the same format.
+    pub manifest_url: str = VERSION_MANIFEST
+    pub codebook: str = ""
+    pub codebook_args: Vec<str> = []
+    /// Names for the constants codebook puts back.
+    pub constants: str = ""
+    pub decompiler: str = ""
+    pub decompiler_args: Vec<str> = []
+    pub dependencies: Dependencies = Dependencies {}
+
+    pub patches: Patches
+    /// The folder that gets `java` and `resources`.
+    pub output: str
+    pub access_transformers: str = ""
+    /// Library files to import even though no patch touches them.
+    pub imports: str = ""
+    /// Every library with patched files.
+    pub patched_libraries: Vec<str> = []
+}
+
+/// Written as `"io.papermc:mache:26.4.1+build.1"` or `{ "path": "../mache" }`.
+pub enum MacheFrom { Published(str), Folder(str) }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct MacheFolder { path: str }
+
+impl std.Json for MacheFrom {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let written: TextOr<MacheFolder> = match x { .Published(name) => .Text(name.clone()), .Folder(path) => .Object(MacheFolder { path: path.clone() }) }
+        std.Json.to_json(written, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        match std.Json.from_json_at<TextOr<MacheFolder>>(bytes, mut at, depth)? { .Text(name) => .Published(name), .Object(folder) => .Folder(folder.path) }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { fail std.json.Bad { at: 0, field: .None, expected: "a mache", found: .Missing } }
+}
+
+/// Libraries on top of Minecraft's own, with the names and meaning they have in Gradle.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Dependencies {
+    pub compile_only: Vec<str> = []
+    pub implementation: Vec<str> = []
+    pub runtime_only: Vec<str> = []
+}
+
+pub fn Dependencies.is_empty(d: Dependencies) -> bool {
+    d.compile_only.len() == 0 && d.implementation.len() == 0 && d.runtime_only.len() == 0
+}
+
+pub fn Dependencies.for_compiling(d: Dependencies) -> Vec<str> {
+    let all = d.compile_only.clone()
+    all.append_cloned(d.implementation)
+    all
+}
+
+/// Makes the paths of files to read work from outside the project's own folder. Output paths stay
+/// as written, because forks use them as names.
+pub fn Config.move_under(mut c: Config, root: str) {
+    c.minecraft.patches.sources = under(root, c.minecraft.patches.sources)
+    c.minecraft.patches.resources = under(root, c.minecraft.patches.resources)
+    c.minecraft.patches.features = under(root, c.minecraft.patches.features)
+    c.minecraft.access_transformers = under(root, c.minecraft.access_transformers)
+    c.minecraft.imports = under(root, c.minecraft.imports)
+    for dir in mut c.upstream_dirs {
+        dir.patches.files = under(root, dir.patches.files)
+        dir.patches.features = under(root, dir.patches.features)
+    }
+    for file in mut c.upstream_files { file.patch = under(root, file.patch) }
+}
+
+/// Reads a `papercut.json`, fills in what it leaves out and checks it.
+priv fn read_config(path: str, text: str) -> Config fails { Problem } {
+    let config: Config = read_json(path, text)?
+    config.finish() catch { Problem { message } => fail problem("$path: $message") }
+    config
+}
+
+priv fn Config.finish(mut config: Config) fails { Problem } {
+    if config.downloads.repositories.len() == 0 { fail problem("downloads.repositories has to list the Maven repositories to use, such as https://repo.papermc.io/repository/maven-public") }
+    for url in config.downloads.repositories { if url != MAVEN_LOCAL && !url.starts_with("https://") { fail problem("$url in downloads.repositories has to be $MAVEN_LOCAL or start with https://") } }
+    if config.roulette != "" { let _ = split_url(config.roulette) catch { Problem { message } => fail problem("roulette: $message") } }
+    config.minecraft.patches.options.fill(config.patch_defaults)
+    for dir in mut config.upstream_dirs { dir.patches.options.fill(config.patch_defaults) }
+    // Next to the patches
+    if config.minecraft.patches.rejects == "" { config.minecraft.patches.rejects = beside(config.minecraft.patches.sources) }
+    for dir in mut config.upstream_dirs {
+        if dir.patches.rejects == "" { dir.patches.rejects = beside(dir.patches.files) }
+    }
+    let mc = config.minecraft
+    if mc.side != "server" && mc.side != "client" && (mc.side != "" || config.upstream is .None) { fail problem("minecraft.side has to be \"server\" or \"client\"") }
+    if config.upstream is .None && (config.upstream_dirs.len() > 0 || config.upstream_files.len() > 0) {
+        fail problem("upstreamDirs and upstreamFiles need an upstream")
+    }
+    if config.upstream is .Some(upstream) {
+        if mc.mache is .Some(_) || mc.sets_recipe() { fail problem("the Minecraft version, mache and its settings come from ${upstream.name}, so they can't be set here") }
+        if upstream.path != "" {
+            if upstream.git != "" || upstream.commit != "" { fail problem("${upstream.name} is either a path, or git and a commit") }
+        } else {
+            if upstream.git == "" { fail problem("${upstream.name} needs git and a commit, or a path") }
+            if !is_commit(upstream.commit) { fail problem("the commit of ${upstream.name} has to be a full 40-character hash") }
+        }
+        return
+    }
+    if mc.mache is .Some(.Published(name)) && (name.split(":").len() != 3 || name.contains("@")) {
+        fail problem("minecraft.mache should look like io.papermc:mache:26.4.1+build.1, not $name")
+    }
+    if mc.mache is .Some(_) {
+        if mc.sets_recipe() { fail problem("minecraft.mache already sets the version, manifestUrl, codebook, constants, decompiler and dependencies") }
+        return
+    }
+    for (field, value) in [("version", mc.version.clone()), ("codebook", mc.codebook.clone()), ("constants", mc.constants.clone()), ("decompiler", mc.decompiler.clone()), ("codebookArgs", std.text.join(mc.codebook_args, " ")), ("decompilerArgs", std.text.join(mc.decompiler_args, " "))] {
+        if value == "" { fail problem("minecraft needs either mache, or $field") }
+    }
+    if mc.patches.resources != "" || mc.patches.features != "" { fail problem("mache only has patches for sources, so only sources can be set in minecraft.patches") }
+    if config.roulette != "" { fail problem("there's no roulette for mache") }
+}
+
+/// Whether any of the settings that only mache itself has are there.
+priv fn Minecraft.sets_recipe(mc: Minecraft) -> bool {
+    mc.version != "" || mc.manifest_url != VERSION_MANIFEST || mc.codebook != "" || mc.codebook_args.len() > 0 || mc.constants != "" || mc.decompiler != "" || mc.decompiler_args.len() > 0 || !mc.dependencies.is_empty()
+}
+
+priv fn beside(patches: str) -> str { if patches.contains("/") { "${parent_of(patches)}/rejected" } else { "rejected" } }
+
+priv fn under(root: str, path: str) -> str { if path == "" { "" } else { "$root/$path" } }
+
+priv fn is_commit(text: str) -> bool { text.len() == 40 && std.enc.is_lower_hex(text) }

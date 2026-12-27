@@ -1,0 +1,101 @@
+namespace papercut
+
+@derive(Copy, Eq, Show)
+pub enum Algorithm { Sha1, Sha256 }
+
+/// A file to download, and the hash it must have.
+pub struct Remote {
+    url: str
+    algorithm: Algorithm
+    hash: str
+    /// Where it is if someone else already downloaded it. It's used from there, not from the store.
+    local: str = ""
+}
+
+/// A file Gradle downloaded, used where it is.
+priv fn local_file(path: str) -> Remote needs { std.sys.Fs } fails { Problem } {
+    Remote { url: leaf(path), algorithm: .Sha256, hash: hash_file(path)?, local: absolute(path)? }
+}
+
+priv fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+pub fn Remote.matches(r: Remote, bytes: [u8]) -> bool {
+    match r.algorithm {
+        .Sha256 => sha256_hex(bytes) == r.hash,
+        .Sha1 => std.enc.hex_str(std.crypto.sha1(bytes)) == r.hash,
+    }
+}
+
+/// Where a file with this hash lives in the store. Its real name is kept because tools print it.
+pub fn Store.path_of(store: Store, r: Remote) -> str {
+    if r.local != "" { return r.local.clone() }
+    "${store.root}/downloads/${r.hash}/${leaf(r.url)}"
+}
+
+pub fn Store.put(store: Store, file: Remote, bytes: [u8]) needs { Machine } fails { Problem } {
+    let work = store.scratch("file")?
+    defer discard(work)
+    put_file("$work/file", bytes)?
+    move_to("$work/file", store.path_of(file))?
+}
+
+/// Copies a local file that can change into the store.
+pub fn Store.keep(store: Store, path: str) -> Remote needs { Machine } fails { Problem } {
+    let file = Remote { url: leaf(path), algorithm: .Sha256, hash: hash_file(path)? }
+    let kept = store.path_of(file)
+    if !exists(kept) {
+        let work = store.scratch("keep")?
+        defer discard(work)
+        copy_file(path, "$work/file")?
+        move_to("$work/file", kept)?
+    }
+    file
+}
+
+/// Downloads the files the store doesn't have yet, and returns the path of each one.
+pub fn Store.fetch(store: Store, files: [Remote]) -> Vec<str> needs { Machine } fails { Problem } {
+    let missing = [file.clone() for file in files if !exists(store.path_of(file))]
+    if missing.len() > 0 {
+        say(if missing.len() == 1 { "Downloading ${leaf(missing[0].url)}" } else { "Downloading ${missing.len()} files" })
+        // A few at a time, because they're held in memory until they're checked.
+        let at: u64 = 0
+        while at < missing.len() {
+            let end = std.num.min(at + 32, missing.len())
+            let answers = http.Client.execute_all([request(file.url) for file in missing[at..end]], 16)
+            for i in 0..answers.len() {
+                let file = missing[at + i]
+                match answers[i] {
+                    .Ok(answer) => {
+                        if answer.status != 200 { fail problem("${file.url} can't be downloaded: the server answered ${answer.status}") }
+                        if !file.matches(answer.body) { fail problem("${file.url} doesn't have the expected hash ${file.hash}") }
+                        store.put(file, answer.body)?
+                    },
+                    .Err(e) => fail problem("the download failed: ${e.describe()}"),
+                }
+            }
+            at = end
+        }
+    }
+    for file in files { if file.local == "" { mark_used("${store.root}/downloads/${file.hash}") } }
+    [store.path_of(f) for f in files]
+}
+
+/// Allows more than the default minute, because large files need it.
+priv fn request(url: str) -> http.ClientRequest {
+    http.ClientRequest.get(url).with_timeout(http.ClientTimeout { total_ms: 600_000 }).with_max_response_bytes(1_000_000_000)
+}
+
+/// Downloads one file, or nothing when the server doesn't have it.
+priv fn download(url: str) -> Option<Vec<u8>> needs { http.Client } fails { Problem } {
+    let answer = http.Client.execute(request(url)) catch { e => fail problem("the download failed: ${e.describe()}") }
+    if answer.status == 404 { return .None }
+    if answer.status != 200 { fail problem("$url can't be downloaded: the server answered ${answer.status}") }
+    .Some(answer.body)
+}
+
+/// Puts downloaded bytes in the store, and returns them as a file with their hash.
+pub fn Store.add(store: Store, url: str, bytes: [u8]) -> Remote needs { Machine } fails { Problem } {
+    let file = Remote { url: url.clone(), algorithm: .Sha256, hash: sha256_hex(bytes) }
+    store.put(file, bytes)?
+    file
+}

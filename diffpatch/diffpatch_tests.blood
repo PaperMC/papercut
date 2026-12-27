@@ -1,0 +1,171 @@
+namespace diffpatch
+
+priv fn patched(old: str, patch: str, options: Options) -> str {
+    let p = patch_text(old, patch, options) catch { BadPatch { line, message } => return "bad patch at $line: $message" }
+    let text = p.text.to_str() ?? "not text"
+    if p.rejects is .Some(r) { "rejected\n${r.to_str() ?? ""}" } else { text }
+}
+
+priv fn made(old: Option<str>, new: Option<str>) -> str {
+    let .Some(patch) = diff_text("x/Y.java", old, new, 3, .Auto) else { return "no patch" }
+    patch.to_str() ?? "not text"
+}
+
+priv const TEN: str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n"
+
+test "a patch round trips" {
+    let new = "a\nb\nc\nD\ne\nf\ng\nh\ni\ni2\nj\n"
+    let patch = made(.Some(TEN), .Some(new.clone()))
+    assert patch == "--- a/x/Y.java\n+++ b/x/Y.java\n@@ -1,10 +_,11 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n h\n i\n+i2\n j\n"
+    assert patched(TEN, patch, Options { mode: .Exact }) == new
+}
+
+test "headers with every line number" {
+    let new = "x\n${TEN}k\n"
+    let .Some(made) = diff_text("Y.java", .Some(TEN), .Some(new.clone()), 1, .Full) else { assert false; return }
+    let patch = made.to_str() ?? "not text"
+    assert patch == "--- a/Y.java\n+++ b/Y.java\n@@ -1,1 +1,2 @@\n+x\n a\n@@ -10,1 +11,2 @@\n j\n+k\n"
+    assert patched(TEN, patch, Options { mode: .Exact }) == new
+}
+
+test "equal files have no patch" {
+    assert made(.Some(TEN), .Some(TEN)) == "no patch"
+}
+
+test "creating and deleting a file" {
+    let create = made(.None, .Some("a\nb\n"))
+    assert create == "--- /dev/null\n+++ b/x/Y.java\n@@ -1,0 +_,2 @@\n+a\n+b\n"
+    assert patched("", create, Options { mode: .Exact }) == "a\nb\n"
+    let delete = made(.Some("a\nb\n"), .None)
+    assert delete == "--- a/x/Y.java\n+++ /dev/null\n@@ -1,2 +_,0 @@\n-a\n-b\n"
+    assert patched("a\nb\n", delete, Options { mode: .Exact }) == ""
+}
+
+test "offset finds the closest match, and later hunks follow it" {
+    let patch = "@@ -2,1 +_,1 @@\n-x\n+y\n@@ -4,1 +_,1 @@\n-z\n+w\n"
+    assert patched("x\n0\n0\n0\nx\n0\nz\n", patch, Options {}) == "y\n0\n0\n0\nx\n0\nw\n"
+    // The first `x` is one line below the header, the second is five below.
+    assert patched("0\n0\n0\nx\n0\n0\n0\nx\n", "@@ -3,1 +_,1 @@\n-x\n+y\n", Options {}) == "0\n0\n0\ny\n0\n0\n0\nx\n"
+    assert patched("0\nx\n", "@@ -1,1 +_,1 @@\n-x\n+y\n", Options { mode: .Exact }).starts_with("rejected")
+}
+
+test "access mode keeps the file's own access words" {
+    let patch = "@@ -1,2 +_,3 @@\n private int a;\n+int b;\n int c;\n"
+    assert patched("public int a;\nint c;\n", patch, Options { mode: .Access }) == "public int a;\nint b;\nint c;\n"
+    assert patched("public long a;\nint c;\n", patch, Options { mode: .Access }).starts_with("rejected")
+}
+
+test "fuzzy keeps lines the hunk doesn't know about" {
+    let patch = "@@ -1,4 +_,5 @@\n int first = one(1);\n int second = two(2);\n+int added = 0;\n int third = three(3);\n int fourth = four(4);\n"
+    let old = "int first = one(1);\nint second = two(20);\nint extra = 9;\nint third = three(3);\nint fourth = four(4);\n"
+    let new = "int first = one(1);\nint second = two(20);\nint extra = 9;\nint added = 0;\nint third = three(3);\nint fourth = four(4);\n"
+    assert patched(old, patch, Options { mode: .Fuzzy }) == new
+    assert patched(old, patch, Options {}).starts_with("rejected")
+}
+
+test "a rejected hunk is written out and the rest still apply" {
+    let patch = "@@ -1,1 +_,2 @@\n-nope\n+x\n+y\n@@ -3,1 +_,1 @@\n-c\n+C\n"
+    let p = patch_text(TEN, patch, Options {})?
+    assert p.text.to_str()? == "a\nb\nC\nd\ne\nf\ng\nh\ni\nj\n"
+    let .Some(rejects) = p.rejects else { return std.test.fail_msg("nothing came back") }
+    assert rejects.to_str()? == "++++ REJECTED HUNK: 1\n@@ -1,1 +1,2 @@\n-nope\n+x\n+y\n++++ END HUNK\n"
+}
+
+test "a missing final newline belongs to the side it follows" {
+    assert patched("a", "@@ -1,1 +_,1 @@\n-a\n\\ No newline at end of file\n+b\n", Options {}) == "b\n"
+    assert patched("a\n", "@@ -1,1 +_,1 @@\n-a\n+b\n\\ No newline at end of file\n", Options {}) == "b"
+}
+
+test "context that lost its trailing space still reads" {
+    assert patched("a\n\nb\n", "@@ -1,3 +_,3 @@\n a\n\n-b\n+c\n", Options { mode: .Exact }) == "a\n\nc\n"
+}
+
+test "bad patches say which line" {
+    assert patched("a\n", "@@ -1,2 +_,1 @@\n-a\n", Options {}) == "bad patch at 2: the last hunk ends before the line count in its header"
+    assert patched("a\n", "@@ -1,1 +5,1 @@\n-a\n+b\n", Options {}) == "bad patch at 1: the hunk header should start at line 1 of the new file"
+}
+
+test "a character that isn't ASCII can be anywhere in a line" {
+    let patch = "@@ -1,2 +_,2 @@\n- \"é\n+ \"è\n \"→\n"
+    assert patched(" \"é\n\"→\n", patch, Options {}) == " \"è\n\"→\n"
+}
+
+test "a hunk can remove lines that an earlier one below it changed" {
+    let patch = "@@ -2,1 +_,1 @@\n-b\n+B\n@@ -1,4 +_,0 @@\n-a\n-B\n-c\n-d\n"
+    assert patched("a\nb\nc\nd\ne\n", patch, Options {}) == "e\n"
+}
+
+test "a moved hunk doesn't land inside lines an earlier one added" {
+    let patch = "@@ -2,1 +_,3 @@\n-a\n+A\n+}\n+B\n@@ -3,1 +_,1 @@\n-}\n+};\n"
+    assert patched("}\na\nb\nc\n", patch, Options {}) == "};\nA\n}\nB\nb\nc\n"
+}
+
+test "line endings and a missing final newline make no patch" {
+    assert made(.Some("a\nb\n"), .Some("a\r\nb")) == "no patch"
+    assert made(.Some(""), .Some("")) == "no patch"
+}
+
+test "a line number that is too large is an error" {
+    assert patched("a\n", "@@ -1,9223372036854775808 +_,1 @@\n-a\n", Options {}).starts_with("bad patch at 1: unreadable hunk header")
+}
+
+test "fuzzy finds a hunk that is longer than what is left of it" {
+    let patch = "@@ -1,6 +_,7 @@\n int gone = 0;\n int first = one(1);\n int second = two(2);\n+int added = 0;\n int third = three(3);\n int fourth = four(4);\n int fifth = five(5);\n"
+    let old = "int first = one(1);\nint second = two(2);\nint third = three(3);\nint fourth = four(4);\n"
+    let new = "int first = one(1);\nint second = two(2);\nint added = 0;\nint third = three(3);\nint fourth = four(4);\n"
+    assert patched(old, patch, Options { mode: .Fuzzy }) == new
+    assert patched(old, patch, Options { mode: .Fuzzy, min_score: 0.7f32 }).starts_with("rejected")
+    assert patched("", patch, Options { mode: .Fuzzy }).starts_with("rejected")
+}
+
+/// [[Words.likeness]] without its shortcuts.
+priv fn simple_likeness(a: [u32], b: [u32]) -> f32 {
+    let row: Vec<u64> = Vec.from_fn(b.len() + 1) { j => j }
+    for i in 0..a.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let above = row[j + 1]
+            let change = if a[i] == b[j] { diagonal } else { diagonal + 1 }
+            row[j + 1] = std.num.min(change, std.num.min(above, row[j]) + 1)
+            diagonal = above
+        }
+    }
+    if row[b.len()] == 0 { return 1.0f32 }
+    let score = 1.0f32 - row[b.len()].to_f32() / (std.num.max(a.len(), b.len()).to_f32() / 2.0f32)
+    if score > 0.0f32 { score } else { 0.0f32 }
+}
+
+test "likeness is the share of words that stay the same" {
+    let state: u64 = 7
+    let texts: Vec<str> = ["", "x"]
+    // Lines of up to 200 words. Every other one is the last one with a few changes.
+    for n in 0..60 {
+        let line = if n % 2 == 1 { texts[texts.len() - 1].clone() } else { "" }
+        for _ in 0..if n % 2 == 1 { n / 6 } else { n * 3 } {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let word = ["a", "(", ";", "name", " "][state / 65536 % 5]
+            line = if state % 3 == 0 && n % 2 == 1 { "$word$line" } else { "$line$word" }
+        }
+        texts.push(move line)
+    }
+    let numbers: Map<str, ()> = Map.new()
+    let split: Vec<Vec<u32>> = []
+    for text in texts {
+        let out: Vec<u32> = []
+        split_words(text, mut numbers, mut out)
+        split.push(move out)
+    }
+    let book = Book.new()
+    let lines = [book.line(text) for text in texts]
+    let words = Words.new()
+    let alike: u64 = 0
+    for a in 0..lines.len() {
+        for b in 0..lines.len() {
+            let score = words.likeness(book, lines[a], lines[b])
+            assert score == simple_likeness(split[a], split[b])
+            if a != b && score > 0.0f32 { alike += 1 }
+        }
+    }
+    assert alike > 50
+}

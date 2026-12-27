@@ -1,0 +1,31 @@
+namespace papercut
+
+/// Reads settings that people write, so an error says where to look.
+priv fn read_json<T: std.Json>(path: str, text: str) -> T fails { Problem } {
+    std.json.decode<T>(text) catch { e => {
+        let field = if e.field is .Some(name) { "$name: " } else { "" }
+        fail problem("$path:${e.location(text).line}: ${field}expected ${e.expected}, found ${e.found}")
+    } }
+}
+
+/// A setting that's either text or an object, such as `patches: "folder"` and `patches: { ... }`.
+priv enum TextOr<T> { Text(str), Object(T) }
+
+impl<T: std.Json> std.Json for TextOr<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Text(text) => std.Json.to_json(text, mut out, mut at),
+            .Object(value) => std.Json.to_json(value, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' { return .Text(std.Json.from_json_at(bytes, mut at, depth)?) }
+        .Object(std.Json.from_json_at(bytes, mut at, depth)?)
+    }
+
+    fn absent() -> Self fails { std.json.Bad } { .Object(std.Json.absent()?) }
+}

@@ -1,0 +1,85 @@
+namespace papercut
+
+/// What's in the user's own `config.json`: settings for this machine, whichever project it is.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct User {
+    @std.Json(rename: "$$schema", omit_empty)
+    pub schema: str = ""
+    /// The folder for the store. `PAPERCUT_STORE` goes before it.
+    pub store: str = ""
+    pub downloads: UserDownloads = UserDownloads {}
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct UserDownloads {
+    /// Goes before the project's own.
+    pub cache_changing_modules_for: Option<Period> = .None
+    /// What to download from instead: the start of a URL, and what takes its place.
+    pub mirrors: Map<str, str> = Map.new()
+}
+
+/// Downloads from the user's mirrors. It goes around the redirects, so those are followed as they are.
+priv layer Mirrors(user: User): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(user.mirrored_request(req))?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all([user.mirrored_request(req) for req in reqs].view_of(), max_in_flight)
+    }
+
+    ..
+}
+
+/// Where the user's config is, if this machine has a place for one.
+priv fn user_config_path() -> Option<str> needs { std.sys.Env } {
+    .Some("${std.sys.config_dir()?}/papercut/config.json")
+}
+
+priv fn load_user() -> User needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let .Some(path) = user_config_path() else { return User {} }
+    if !exists(path) { return User {} }
+    read_user(path, read_text(path)?)?
+}
+
+priv fn read_user(path: str, text: str) -> User fails { Problem } {
+    let user: User = read_json(path, text)?
+    if user.store != "" && !std.path.is_abs_in(std.path.host_flavor(), user.store) { fail problem("$path: store has to be a full path, not ${user.store}") }
+    for (from, to) in user.downloads.mirrors.entries() {
+        for url in [from.clone(), to.clone()] {
+            if !url.starts_with("https://") { fail problem("$path: $url in downloads.mirrors has to start with https://") }
+        }
+    }
+    user
+}
+
+/// Where to download a URL from. The mirror for the longest part of it counts.
+pub fn User.mirrored(user: User, url: str) -> str {
+    let best = ""
+    let out = url.clone()
+    for (from, to) in user.downloads.mirrors.entries() {
+        let start = without_end(from, "/")
+        if start.len() > best.len() && (url == start || url.starts_with("$start/")) {
+            best = start.clone()
+            out = "${without_end(to, "/")}${url[start.len()..url.len()]}"
+        }
+    }
+    out
+}
+
+priv fn User.mirrored_request(user: User, req: http.ClientRequest) -> http.ClientRequest {
+    let out = req.clone()
+    out.url = user.mirrored(req.url)
+    out
+}
+
+/// A failed download names the original URL, so this adds the mirror it really came from.
+pub fn User.explain(user: User, message: str) -> str {
+    let out = message.clone()
+    for (from, to) in user.downloads.mirrors.entries() {
+        if message.contains(without_end(from, "/")) { out = "$out\nYour config.json downloads $from from $to" }
+    }
+    out
+}

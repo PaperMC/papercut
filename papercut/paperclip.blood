@@ -1,0 +1,73 @@
+namespace papercut
+
+/// A jar that's stored as a patch for one of Mojang's.
+priv struct Replaced { list: str, old: Bundled, new: Bundled }
+
+/// Turns a bundler jar into a Paperclip. Jars that are also in Mojang's server jar are removed, and changed
+/// ones become patches. Paperclip downloads Mojang's jar and puts everything back.
+pub fn World.paperclip(world: World, bundler: str) -> Vec<u8> needs { Machine } fails { Problem } {
+    let mojang_path = world.server_jar()?
+    let mojang_bytes = read_bytes(mojang_path)?
+    let mojang = read_jar(mojang_bytes, mojang_path)?
+    let jar = open_jar(bundler)?
+
+    let replaced: Vec<Replaced> = []
+    for list in [VERSIONS, LIBRARIES] {
+        let theirs = bundled_list(mojang, list)?
+        let ours = bundled_list(jar, list)?
+        for new in move ours {
+            let .Some(old) = counterpart(theirs, new) else { continue }
+            if old.hash != new.hash {
+                replaced.push(Replaced { list: list.clone(), old, new })
+                continue
+            }
+            if old.path != new.path { fail problem("${new.id} is the same as in Mojang's server jar, but at another path, which Paperclip can't handle") }
+            let _ = jar.remove("META-INF/$list/${new.path}")
+        }
+    }
+
+    let lines: Vec<str> = []
+    for one in replaced {
+        let path = "META-INF/${one.list}/${one.new.path}"
+        let old = jar_bytes(mojang, "META-INF/${one.list}/${one.old.path}")?
+        let new = jar_bytes(jar, path)?
+        let patch = bsdiff.diff(old, new)
+        let _ = jar.remove(path)
+        let patch_path = patch_path(one)
+        // The patch is already compressed
+        put_in_jar(mut jar, "META-INF/${one.list}/$patch_path", patch, .Stored)?
+        lines.push(std.text.join([one.list.clone(), one.old.hash.clone(), sha256_hex(patch), one.new.hash.clone(), one.old.path.clone(), patch_path, one.new.path.clone()], "\t"))
+    }
+    put_in_jar(mut jar, "META-INF/patches.list", std.bytes.of_str("${std.text.join(lines, "\n")}\n"), .Deflated)?
+
+    let version = world.chain[0].pins.new.minecraft
+    let url = version_info(world.store, version)?.downloads.server.url
+    put_in_jar(mut jar, "META-INF/download-context", std.bytes.of_str("${sha256_hex(mojang_bytes)}\t$url\tmojang_${version.id}.jar"), .Deflated)?
+    jar.to_bytes()
+}
+
+/// The patch goes where the new jar was, and is named after the old one.
+priv fn patch_path(one: Replaced) -> str {
+    let name = std.path.file_name(one.old.path) ?? one.old.path.clone()
+    "${parent_of(one.new.path)}/$name.patch"
+}
+
+/// Mojang's jar for `new`: the one with the same ID, or the same library in another version.
+priv fn counterpart(theirs: [Bundled], new: Bundled) -> Option<Bundled> {
+    for old in theirs { if old.id == new.id { return .Some(old.clone()) } }
+    let library = without_version(new.id)?
+    for old in theirs { if without_version(old.id) == .Some(library.clone()) { return .Some(old.clone()) } }
+    .None
+}
+
+/// The group, name and classifier of a library's coordinates. Minecraft versions have none.
+priv fn without_version(id: str) -> Option<str> {
+    let parts = id.split(":")
+    if parts.len() < 3 { return .None }
+    let classifier = if parts.len() > 3 { parts[3].clone() } else { "" }
+    .Some("${parts[0]}:${parts[1]}:$classifier")
+}
+
+priv fn put_in_jar(mut jar: zip.Archive, name: str, bytes: [u8], method: zip.Method) fails { Problem } {
+    jar.put(name, bytes, method) catch { e => fail problem("can't add $name to the jar: ${std.text.show(e)}") }
+}

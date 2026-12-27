@@ -1,0 +1,146 @@
+namespace bsdiff
+
+/// A hash table of windows in the old file. The low bits of an entry are the window's number, and the high
+/// bits are part of its hash. An entry goes in the first free slot from its hash on. `seen` has a bit for
+/// every hash, to skip lookups that can't find anything.
+priv struct Index { entries: Vec<u32>, seen: Vec<u64>, bits: u64 }
+
+@derive(Copy)
+priv struct Hash { slot: u64, tag: u32, bit: u64 }
+
+/// A run of bytes that is the same in both files.
+@derive(Copy)
+priv struct Match { new: u64, old: u64, len: u64 }
+
+/// The shortest match that can be found, in bytes.
+priv const WINDOW: u64 = 32
+
+/// Only windows that start this far apart in the old file are in the index.
+priv const APART: u64 = 16
+
+/// At most this many windows with the same hash are in the index.
+priv const COPIES: u64 = 32
+
+/// The search for a longer match stops at this length.
+priv const PLENTY: u64 = 65536
+
+/// How many slots one task fills. An entry never leaves the region its hash is in.
+priv const REGION: u64 = 524288
+
+priv const EMPTY: u32 = 4294967295
+
+/// How much of the new file is searched in one task.
+priv const PART: u64 = 1048576
+
+/// The matches between two files, in the order of the new one. They don't overlap.
+priv fn find_matches(old: [u8], new: [u8]) -> Vec<Match> needs { std.tasks.Tasks } {
+    let index = Index.new(old)
+    let starts: Vec<u64> = [k * PART for k in 0..(new.len() + PART - 1) / PART]
+    let parts = std.tasks.par_map_dynamic(starts, 1, { from => index.matches(old, new, from, std.num.min(from + PART, new.len())) })
+    let out: Vec<Match> = []
+    for part in parts { out.append_copy(part) }
+    out
+}
+
+priv fn Index.new(old: [u8]) -> Index needs { std.tasks.Tasks } {
+    let count = if old.len() < WINDOW { 0 } else { (old.len() - WINDOW) / APART + 1 }
+    let bits: u64 = 4
+    while (1u64 << bits) < count + count / 2 { bits += 1 }
+    let seen: Vec<u64> = Vec.filled(1u64 << (bits - 4), 0)
+    for k in 0..count {
+        let bit = hash_at(old, k * APART, bits).bit
+        seen[bit / 64] = seen[bit / 64] | (1u64 << (bit % 64))
+    }
+    // Every task reads the whole file, but only fills its own region.
+    let entries: Vec<u32> = Vec.filled(1u64 << bits, EMPTY)
+    std.tasks.par_for_chunks_mut(mut entries, REGION, { which, mut slots =>
+        for k in 0..count {
+            let hash = hash_at(old, k * APART, bits)
+            if hash.slot / REGION != which { continue }
+            let at = hash.slot % REGION
+            let copies: u64 = 0
+            while slots[at] != EMPTY && copies < COPIES {
+                if hash.is_of(slots[at], bits) { copies += 1 }
+                at = (at + 1) & (slots.len() - 1)
+            }
+            if copies < COPIES { slots[at] = k.to_u32() | hash.tag }
+        }
+    })
+    Index { entries, seen, bits }
+}
+
+/// Hashes the first and last eight bytes of a window.
+@inline
+priv fn hash_at(d: [u8], at: u64, bits: u64) -> Hash {
+    let mixed = std.bytes.load_u64_le(d, at).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ std.bytes.load_u64_le(d, at + WINDOW - 8)
+    let hash = mixed.rotate_left(32).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+    Hash { slot: hash >> (64 - bits), tag: ((hash >> bits) << bits).to_u32(), bit: hash >> (62 - bits) }
+}
+
+@inline
+priv fn Hash.is_of(hash: Hash, entry: u32, bits: u64) -> bool { ((entry ^ hash.tag) >> bits.to_u32()) == 0 }
+
+/// The matches in `new[from..to]`.
+priv fn Index.matches(index: Index, old: [u8], new: [u8], from: u64, to: u64) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let last = Match { new: from, old: from, len: 0 }
+    let at = from
+    while at + WINDOW <= to {
+        let free = last.new + last.len
+        // Tries to continue the last match first, because that doesn't need a new step
+        let found = match_at(old, new, last.old + (at - last.new), at, free, to)
+        if found.len == 0 {
+            found = index.longest(old, new, at, free, to)
+            if found.len == 0 { at += 1; continue }
+            // Continuing the last match with a few wrong bytes can still beat starting a new step
+            let end = std.num.min(found.new + found.len, at + PLENTY)
+            if differing(old, new, last.old + (found.new - last.new), found.new, end) <= WINDOW { at = end; continue }
+        }
+        out.push(found)
+        last = found
+        at = found.new + found.len
+    }
+    out
+}
+
+/// The longest match for the window at `at`. If it has one, or the last match just ended, this also tries the
+/// next few windows, because the index only has every 16th window of the old file.
+priv fn Index.longest(index: Index, old: [u8], new: [u8], at: u64, free: u64, to: u64) -> Match {
+    let best = Match { new: at, old: 0, len: 0 }
+    let wrap = std.num.min(index.entries.len(), REGION) - 1
+    for next in at..std.num.min(at + APART, to - WINDOW + 1) {
+        let hash = hash_at(new, next, index.bits)
+        if (index.seen[hash.bit / 64] >> (hash.bit % 64)) & 1 == 1 {
+            let slot = hash.slot
+            while index.entries[slot] != EMPTY && best.len < PLENTY {
+                let entry = index.entries[slot]
+                if hash.is_of(entry, index.bits) {
+                    let found = match_at(old, new, (entry ^ hash.tag).to_u64() * APART, next, free, to)
+                    if found.len > best.len { best = found }
+                }
+                slot = (slot - (slot & wrap)) + ((slot + 1) & wrap)
+            }
+        }
+        if best.len == 0 && at != free { break }
+    }
+    best
+}
+
+/// The match that covers these two positions, or an empty one if the windows differ.
+@inline
+priv fn match_at(old: [u8], new: [u8], old_at: u64, new_at: u64, free: u64, to: u64) -> Match {
+    let none = Match { new: new_at, old: old_at, len: 0 }
+    if old_at + WINDOW > old.len() || std.bytes.load_u64_le(old, old_at) != std.bytes.load_u64_le(new, new_at) { return none }
+    let len = std.bytes.common_prefix_len(old[old_at..], new[new_at..to])
+    if len < WINDOW { return none }
+    let back: u64 = 0
+    while new_at - back > free && old_at > back && old[old_at - back - 1] == new[new_at - back - 1] { back += 1 }
+    Match { new: new_at - back, old: old_at - back, len: back + len }
+}
+
+/// How many bytes of `new[from..to]` differ from the old file at `old_at`.
+priv fn differing(old: [u8], new: [u8], old_at: u64, from: u64, to: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0..to - from { if old_at + i >= old.len() || old[old_at + i] != new[from + i] { count += 1 } }
+    count
+}

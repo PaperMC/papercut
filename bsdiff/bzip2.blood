@@ -1,0 +1,320 @@
+/// Packs bytes as bzip2, which does better than gzip on the parts of a patch that are nearly all zeros.
+namespace bsdiff.bzip2
+
+/// How much a block holds after its runs are shortened, at bzip2's highest level.
+priv const BLOCK: u64 = 899981
+
+/// Symbols that share one choice of code table.
+priv const GROUP: u64 = 50
+
+priv const LONGEST_CODE: u8 = 17
+
+priv struct Bits { bytes: Vec<u8>, held: u64, count: u64 }
+
+priv fn Bits.new() -> Bits { Bits { bytes: [], held: 0, count: 0 } }
+
+/// Adds the lowest `size` bits, at most 32 of them.
+priv fn Bits.push(mut out: Bits, value: u64, size: u64) {
+    out.held = (out.held << size) | value
+    out.count += size
+    while out.count >= 8 {
+        out.count -= 8
+        out.bytes.push(((out.held >> out.count) & 255).to_u8())
+    }
+    out.held = out.held & ((1u64 << out.count) - 1)
+}
+
+priv fn Bits.append(mut out: Bits, other: Bits) {
+    for b in other.bytes { out.push(b.to_u64(), 8) }
+    if other.count > 0 { out.push(other.held, other.count) }
+}
+
+priv struct Block { bytes: Vec<u8>, crc: u32 }
+
+priv struct Packed { bits: Bits, crc: u32 }
+
+pub fn compress(input: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let table = crc_table()
+    let blocks = split(input, table)
+    let packed = std.tasks.par_map_dynamic(blocks, 1, { block => Packed { bits: pack(block), crc: block.crc } })
+    let out = Bits.new()
+    for b in b"BZh9" { out.push(b.to_u64(), 8) }
+    let all: u32 = 0
+    for one in packed {
+        out.append(one.bits)
+        all = ((all << 1) | (all >> 31)) ^ one.crc
+    }
+    out.push(0x177245, 24)
+    out.push(0x385090, 24)
+    out.push(all.to_u64(), 32)
+    if out.count > 0 { out.push(0, 8 - out.count) }
+    out.bytes
+}
+
+/// Splits the input into blocks. Runs of 4 to 255 equal bytes become 4 of them and how many follow.
+priv fn split(input: [u8], table: [u32]) -> Vec<Block> {
+    let blocks: Vec<Block> = []
+    let bytes: Vec<u8> = []
+    let crc: u32 = 0xffff_ffff
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input[i]
+        let run: u64 = 1
+        while run < 255 && i + run < input.len() && input[i + run] == b { run += 1 }
+        if bytes.len() + 5 > BLOCK {
+            blocks.push(Block { bytes: std.mem.replace(mut bytes, []), crc: crc ^ 0xffff_ffff })
+            crc = 0xffff_ffff
+        }
+        for _ in 0..run { crc = (crc << 8) ^ table[((crc >> 24) ^ b.to_u32()).to_u64()] }
+        for _ in 0..std.num.min(run, 4) { bytes.push(b) }
+        if run >= 4 { bytes.push((run - 4).to_u8()) }
+        i += run
+    }
+    if bytes.len() > 0 { blocks.push(Block { bytes, crc: crc ^ 0xffff_ffff }) }
+    blocks
+}
+
+/// bzip2's CRC-32 starts at the highest bit, unlike zip's.
+priv fn crc_table() -> Vec<u32> {
+    let table: Vec<u32> = []
+    for i in 0..256u32 {
+        let c = i << 24
+        for _ in 0..8 { c = if c >> 31 == 1 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 } }
+        table.push(c)
+    }
+    table
+}
+
+priv fn pack(block: Block) -> Bits {
+    let (last, origin) = transform(block.bytes)
+    let used: Vec<bool> = Vec.filled(256, false)
+    for b in last { used[b.to_u64()] = true }
+    let symbols = to_symbols(last, used)
+    let size: u64 = 2
+    for u in used { if u { size += 1 } }
+    let (tables, choices) = choose_tables(symbols, size)
+
+    let out = Bits.new()
+    out.push(0x314159, 24)
+    out.push(0x265359, 24)
+    out.push(block.crc.to_u64(), 32)
+    out.push(0, 1)
+    out.push(origin, 24)
+    push_used(mut out, used)
+    out.push(tables.len(), 3)
+    out.push(choices.len(), 15)
+    push_choices(mut out, choices, tables.len())
+    for lengths in tables { push_lengths(mut out, lengths) }
+    let codes: Vec<Vec<u32>> = [codes_of(lengths) for lengths in tables]
+    for i in 0..symbols.len() {
+        let t = choices[i / GROUP].to_u64()
+        let s = symbols[i].to_u64()
+        out.push(codes[t][s].to_u64(), tables[t][s].to_u64())
+    }
+    out
+}
+
+/// The Burrows-Wheeler transform: the byte before each rotation of the block, in the order of the sorted
+/// rotations, and where the block itself is in that order. Of the smallest rotation, the suffixes have
+/// the same order as the rotations that start with them.
+priv fn transform(bytes: [u8]) -> (Vec<u8>, u64) {
+    let n = bytes.len()
+    let start = smallest_rotation(bytes)
+    let turned: Vec<u32> = [bytes[if start + i < n { start + i } else { start + i - n }].to_u32() for i in 0..n]
+    let last: Vec<u8> = Vec.with_capacity(n)
+    let origin: u64 = 0
+    for p in sorted_suffixes(turned, 255) {
+        let at = p.to_u64()
+        if (at + start) % n == 0 { origin = last.len() }
+        last.push(turned[if at == 0 { n - 1 } else { at - 1 }].to_u8())
+    }
+    (last, origin)
+}
+
+/// Where the rotation that sorts first starts. Compares two rotations at a time. The larger one is ruled
+/// out, together with every rotation that starts in the part where both were equal.
+priv fn smallest_rotation(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let a: u64 = 0
+    let b: u64 = 1
+    let same: u64 = 0
+    while a < n && b < n && same < n {
+        let left = bytes[(a + same) % n]
+        let right = bytes[(b + same) % n]
+        if left == right { same += 1; continue }
+        if left > right { a += same + 1 } else { b += same + 1 }
+        if a == b { b += 1 }
+        same = 0
+    }
+    std.num.min(a, b)
+}
+
+/// Replaces every byte with the number of different bytes since its last use. Runs of zeros are written as
+/// a number with the symbols 0 and 1, and all other values move up by one. The last symbol ends the block.
+priv fn to_symbols(last: [u8], used: [bool]) -> Vec<u16> {
+    let recent: Vec<u8> = []
+    for b in 0..256u64 { if used[b] { recent.push(b.to_u8()) } }
+    let end = (recent.len() + 1).to_u16()
+    let out: Vec<u16> = []
+    let zeros: u64 = 0
+    for b in last {
+        if recent[0] == b { zeros += 1; continue }
+        push_zeros(mut out, zeros)
+        zeros = 0
+        let held = recent[0]
+        let at: u64 = 0
+        while held != b {
+            at += 1
+            let next = recent[at]
+            recent[at] = held
+            held = next
+        }
+        recent[0] = b
+        out.push((at + 1).to_u16())
+    }
+    push_zeros(mut out, zeros)
+    out.push(end)
+    out
+}
+
+priv fn push_zeros(mut out: Vec<u16>, count: u64) {
+    let left = count
+    while left > 0 {
+        left -= 1
+        out.push((left & 1).to_u16())
+        left = left >> 1
+    }
+}
+
+/// Code lengths for up to 6 tables, and the table each group of symbols uses. Starts with a split by
+/// frequency, then improves it a few times.
+priv fn choose_tables(symbols: [u16], size: u64) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let total = symbols.len()
+    let count: u64 = if total < 200 { 2 } else if total < 600 { 3 } else if total < 1200 { 4 } else if total < 2400 { 5 } else { 6 }
+    let often: Vec<u64> = Vec.filled(size, 0)
+    for s in symbols { often[s.to_u64()] += 1 }
+    let tables: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    let left = total
+    for t in 0..count {
+        let wanted = left / (count - t)
+        let sum: u64 = 0
+        let end = from
+        while end < size && (sum < wanted || end == from) { sum += often[end]; end += 1 }
+        if t + 1 == count { end = size }
+        tables.push([if s >= from && s < end { 0u8 } else { 15u8 } for s in 0..size])
+        left -= std.num.min(sum, left)
+        from = end
+    }
+    let choices: Vec<u8> = []
+    for _ in 0..4 {
+        choices.clear()
+        let counts: Vec<Vec<u64>> = [Vec.filled(size, 0) for _ in 0..count]
+        let at: u64 = 0
+        while at < total {
+            let group = symbols[at..std.num.min(at + GROUP, total)]
+            let best: u64 = 0
+            let best_cost = std.u64.MAX
+            for t in 0..count {
+                let cost: u64 = 0
+                for s in group { cost += tables[t][s.to_u64()].to_u64() }
+                if cost < best_cost { best_cost = cost; best = t }
+            }
+            for s in group { counts[best][s.to_u64()] += 1 }
+            choices.push(best.to_u8())
+            at += GROUP
+        }
+        for t in 0..count { tables[t] = code_lengths(counts[t]) }
+    }
+    (tables, choices)
+}
+
+/// Huffman code lengths. Unused symbols get one too. If a code is too long, the counts are halved until all
+/// codes fit.
+priv fn code_lengths(counts: [u64]) -> Vec<u8> {
+    let weights: Vec<u64> = [std.num.max(c, 1) for c in counts]
+    let n = counts.len()
+    loop {
+        let order: Vec<u64> = [(weights[s] << 16) | s for s in 0..n]
+        order.sort_unstable()
+        // Leaves are 0..n, and the nodes above them follow in order of weight.
+        let nodes: Vec<u64> = []
+        let parents: Vec<u64> = Vec.filled(2 * n - 1, 0)
+        let leaf: u64 = 0
+        let node: u64 = 0
+        while nodes.len() + 1 < n {
+            let sum: u64 = 0
+            for _ in 0..2 {
+                if leaf < n && (node >= nodes.len() || order[leaf] >> 16 <= nodes[node]) {
+                    sum += order[leaf] >> 16
+                    parents[leaf] = n + nodes.len()
+                    leaf += 1
+                } else {
+                    sum += nodes[node]
+                    parents[n + node] = n + nodes.len()
+                    node += 1
+                }
+            }
+            nodes.push(sum)
+        }
+        let depths: Vec<u8> = Vec.filled(2 * n - 1, 0)
+        let longest: u8 = 0
+        let i = 2 * n - 2
+        while i > 0 {
+            i -= 1
+            depths[i] = depths[parents[i]] + 1
+            if depths[i] > longest { longest = depths[i] }
+        }
+        if longest <= LONGEST_CODE {
+            let lengths: Vec<u8> = Vec.filled(n, 0)
+            for k in 0..n { lengths[order[k] & 0xffff] = depths[k] }
+            break lengths
+        }
+        for s in 0..n { weights[s] = weights[s] / 2 + 1 }
+    }
+}
+
+priv fn codes_of(lengths: [u8]) -> Vec<u32> {
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0)
+    let next: u32 = 0
+    for size in 1..=LONGEST_CODE {
+        for s in 0..lengths.len() {
+            if lengths[s] == size { codes[s] = next; next += 1 }
+        }
+        next = next << 1
+    }
+    codes
+}
+
+priv fn push_used(mut out: Bits, used: [bool]) {
+    let rows: Vec<u64> = []
+    for r in 0..16u64 {
+        let row: u64 = 0
+        for k in 0..16u64 { row = (row << 1) | if used[r * 16 + k] { 1 } else { 0 } }
+        rows.push(row)
+    }
+    for row in rows { out.push(if row == 0 { 0 } else { 1 }, 1) }
+    for row in rows { if row != 0 { out.push(row, 16) } }
+}
+
+/// Writes each choice as the number of other tables used since that table's last use.
+priv fn push_choices(mut out: Bits, choices: [u8], count: u64) {
+    let recent: Vec<u8> = [t.to_u8() for t in 0..count]
+    for choice in choices {
+        let at: u64 = 0
+        while recent[at] != choice { at += 1; out.push(1, 1) }
+        out.push(0, 1)
+        while at > 0 { recent[at] = recent[at - 1]; at -= 1 }
+        recent[0] = choice
+    }
+}
+
+priv fn push_lengths(mut out: Bits, lengths: [u8]) {
+    let now = lengths[0]
+    out.push(now.to_u64(), 5)
+    for size in lengths {
+        while now < size { out.push(2, 2); now += 1 }
+        while now > size { out.push(3, 2); now -= 1 }
+        out.push(0, 1)
+    }
+}

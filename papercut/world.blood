@@ -1,0 +1,327 @@
+namespace papercut
+
+/// A repository and the ref in it that patches apply to.
+pub struct Base {
+    pub repo: str
+    pub ref: str
+    /// Also fetch the tags that mark each step.
+    pub tags: bool
+    /// Changes when the content does.
+    pub key: str
+}
+
+/// The `main` branch of a step that's a repository.
+pub fn Step.base(step: Step) -> Base { Base { repo: step.dir.clone(), ref: "refs/heads/main", tags: true, key: step.key.clone() } }
+
+/// One project in the chain. The paths in its config are changed to work from the current folder.
+pub struct Project {
+    pub config: Config
+    pub pins: Pins
+    /// Sources jars of every patched library, including the upstream's.
+    pub libraries: Vec<Remote>
+    /// The store's copy of its Git repository, and the commit. Empty for the project being worked on.
+    pub mirror: str
+    pub commit: str
+}
+
+/// The whole chain, with everything that has to be known before applying patches.
+pub struct World {
+    pub store: Store
+    /// From the project on top of mache to the one being worked on.
+    pub chain: Vec<Project>
+    pub recipe: Recipe
+    pub game: Vanilla
+}
+
+/// The JDK for every step, also for the upstreams. It's only looked up when a step needs it, because
+/// Gradle can't load a fork before its build files are applied.
+pub fn World.java(world: World) -> Java needs { Machine } fails { Problem } {
+    world.chain[world.own()].config.java()?
+}
+
+/// The index in the chain of the project being worked on.
+pub fn World.own(world: World) -> u64 { world.chain.len() - 1 }
+
+/// Reads the project in the current folder and all its upstreams.
+priv fn open_world(store: Store, own: Config) -> World needs { Machine } fails { Problem } {
+    let uses: Option<Uses> = .None
+    if own.upstream is .Some(upstream) {
+        uses = .Some(Uses { name: own.name.clone(), papercut: version_in(own.name, ".")?, allow_different: upstream.allow_different_papercut })
+    }
+    open_chain(store, Project { config: own.clone(), pins: Pins.open("papercut.lock")?, libraries: [], mirror: "", commit: "" }, uses)?
+}
+
+/// The same project before the update that's going on, if there is one.
+priv fn open_old(store: Store, config: Config) -> Option<World> needs { Machine } fails { Problem } {
+    let commit = config.updating_from
+    if commit == "" { return .None }
+    let full = git(".", ["rev-parse", "-q", "--verify", "$commit^{commit}"]) catch { _ => fail problem("there's no commit $commit here") }
+    let from = Upstream { name: config.name.clone(), git: git(".", ["rev-parse", "--show-toplevel"])?.trim(), commit: full.trim() }
+    let mirror = store.mirror(from)?
+    let folder = folder_before(store.files_of(mirror, from.commit)?, git(".", ["rev-parse", "--show-prefix"])?.trim(), from.commit)?
+    .Some(open_chain(store, read_project(from, folder, mirror, .None)?, .None)?)
+}
+
+/// The folder the project had at an older commit, where the commit's files are in `root`. If it isn't at `path`
+/// there, it's the only project next to that: mache's folder has the name of the Minecraft version.
+priv fn folder_before(root: str, path: str, commit: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let folder = without_end("$root/$path", "/")
+    if exists("$folder/$CONFIG") || path == "" { return folder }
+    let around = parent_of(folder)
+    let found: Vec<str> = []
+    if exists(around) {
+        for entry in std.sys.Fs.list(around) catch { e => fail problem("can't read $around: ${reason(e)}") } {
+            if exists("$around/${entry.name}/$CONFIG") { found.push("$around/${entry.name}") }
+        }
+    }
+    if found.len() != 1 { fail problem("can't tell where this project was at $commit, because there are ${found.len()} projects next to $path") }
+    found[0].clone()
+}
+
+/// Opens a project and all its upstreams. `uses` is the papercut they all have to use. The projects from
+/// before a Minecraft update have none, because an older papercut was right for them.
+priv fn open_chain(store: Store, own: Project, uses: Option<Uses>) -> World needs { Machine } fails { Problem } {
+    let name = own.config.name.clone()
+    let chain: Vec<Project> = [own.clone()]
+    while chain[chain.len() - 1].config.upstream is .Some(upstream) {
+        let from = upstream.clone()
+        if chain.len() > 16 { fail problem("the upstreams of $name never end") }
+        chain.push(open_project(store, from, uses)?)
+    }
+    chain.reverse()
+
+    let recipe = read_recipe(store, mut chain[0].pins, chain[0].config.minecraft)?
+    chain[0].pins.new.mache = locked_mache(chain[0])
+    recipe.side = side_of(chain)?
+    let game = vanilla(store, chain[0].pins.new.minecraft, recipe.side)?
+    for i in 0..chain.len() {
+        if i > 0 {
+            // A fork's lock holds the whole chain, so Gradle only has to read one.
+            chain[i].pins.new = chain[i - 1].pins.new.clone()
+            chain[i].libraries = chain[i - 1].libraries.clone()
+        }
+        for name in chain[i].config.minecraft.patched_libraries.clone() {
+            let library = chain[i].pins.artifact(store, "$name:sources")?
+            if !chain[i].libraries.any({ one => one.hash == library.hash }) { chain[i].libraries.push(move library) }
+        }
+    }
+    World { store: store.clone(), chain, recipe, game }
+}
+
+priv fn locked_mache(project: Project) -> Option<LockedMache> {
+    match project.config.minecraft.mache {
+        .Some(.Published(name)) => .Some(LockedMache { name: name.clone() }),
+        // The version mache's own build gives to an unreleased mache
+        .Some(.Folder(path)) => .Some(LockedMache { name: "io.papermc:mache:${project.pins.new.minecraft.id}+build.local-SNAPSHOT", path: path.clone() }),
+        .None => .None,
+    }
+}
+
+/// The side the whole chain is made for. The last project that sets one decides.
+priv fn side_of(chain: [Project]) -> str fails { Problem } {
+    let side = ""
+    let from = ""
+    for project in chain {
+        let own = project.config.minecraft.side
+        if own == "" { continue }
+        if side == "client" && own == "server" { fail problem("${project.config.name} can't be for the server, because $from is for the client") }
+        side = own.clone()
+        from = project.config.name.clone()
+    }
+    side
+}
+
+/// A path from the config of a project in `folder`. An absolute path stays as it is.
+priv fn from_folder(folder: str, path: str) -> str { if path == "" { "" } else { std.path.join(folder, path) } }
+
+priv fn open_project(store: Store, wanted: Upstream, uses: Option<Uses>) -> Project needs { Machine } fails { Problem } {
+    let from = wanted.clone()
+    if from.path != "" {
+        let .Some(snapshot) = store.snapshot(from)? else { fail problem("${from.name} has no Git repository in ${from.path}") }
+        from = snapshot
+        from.path = wanted.path.clone()
+    }
+    let mirror = store.mirror(from)?
+    read_project(from, store.files_of(mirror, from.commit)?, mirror, uses)?
+}
+
+/// All files of a commit, from the store's copy of its repository.
+priv fn Store.files_of(store: Store, mirror: str, commit: str) -> str needs { Machine } fails { Problem } {
+    let files = store.step("upstream", ["1", commit.clone()]) { dir =>
+        unpack(read_commit(mirror, commit)?, dir) { _ => true }?
+    }?
+    files.dir.clone()
+}
+
+/// Reads a project from the files of its commit in `folder`.
+priv fn read_project(from: Upstream, folder: str, mirror: str, uses: Option<Uses>) -> Project needs { Machine } fails { Problem } {
+    let path = "$folder/$CONFIG"
+    if !exists(path) || !exists("$folder/papercut.lock") {
+        fail problem("${from.name} at ${from.commit} doesn't use papercut yet")
+    }
+    if uses is .Some(ours) { ours.check(from.name, folder)? }
+    let config = read_config(path, read_text(path)?)?
+    config.move_under(folder)
+    // A relative path only leads somewhere if the upstream is a folder too.
+    if from.path != "" {
+        if config.minecraft.mache is .Some(.Folder(path)) { config.minecraft.mache = .Some(.Folder(from_folder(from.path, path))) }
+        if config.upstream is .Some(above) {
+            let moved = above.clone()
+            moved.path = from_folder(from.path, moved.path)
+            config.upstream = .Some(moved)
+        }
+    } else if config.minecraft.mache is .Some(.Folder(_)) || (config.upstream is .Some(above) && above.path != "") {
+        fail problem("${from.name} at ${from.commit} uses a local folder. Use a path for ${from.name} too, or a commit without it")
+    }
+    Project { config, pins: Pins.open("$folder/papercut.lock")?, libraries: [], mirror: mirror.clone(), commit: from.commit.clone() }
+}
+
+/// Fetches a commit into the store's copy of a repository, with its history. Blame and 3-way merges need that.
+pub fn Store.mirror(store: Store, from: Upstream) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let dir = "${store.root}/git/${sha256_hex(std.bytes.of_str(from.git))[0..32]}"
+    let lock = store.lock("git-${leaf(dir)}")?
+    defer std.sys.Fs.close_quiet(move lock)
+    if !exists("$dir/HEAD") {
+        make_dir(dir)?
+        let _ = git(dir, ["init", "-q", "--object-format=sha1", "--bare"])?
+    }
+    if !has_commit(dir, from.commit) {
+        say("Fetching ${from.name}")
+        // Without a ref, Git's cleanup would remove the commit.
+        let _ = git(dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", from.git.clone(), "+${from.commit}:refs/commits/${from.commit}"])?
+    }
+    mark_used(dir)
+    dir
+}
+
+/// Makes a commit of everything in a folder that no `.gitignore` ignores. The commit is only in the store, and
+/// the folder and its repository don't change. Without uncommitted changes, it's the folder's own commit.
+pub fn Store.snapshot(store: Store, from: Upstream) -> Option<Upstream> needs { Machine } fails { Problem } {
+    let folder = absolute(from.path)?
+    if !exists("$folder/.git") { return .None }
+    let head = git(folder, ["rev-parse", "HEAD"])?.trim()
+    let own = Upstream { name: from.name.clone(), git: folder.clone(), commit: head.clone() }
+    let mirror = store.mirror(own)?
+    // The index is kept, so Git only reads what changed since the last time.
+    let index = "$mirror/papercut-index"
+    let lock = store.lock("index-${leaf(mirror)}")?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Git leaves this behind when papercut is stopped
+    remove("$index.lock")?
+    let _ = git_with_index(mirror, index, ["read-tree", "-i", "-m", head.clone()]) catch { Problem { .. } => {
+        remove(index)?
+        git_with_index(mirror, index, ["read-tree", head.clone()])?
+    } }
+    // This uses the person's own settings, such as `core.autocrlf`, because the files were checked out with them.
+    let add = command("git", ["-C", folder.clone(), "-c", "core.fsmonitor=false", "--git-dir=$mirror", "--work-tree=$folder", "add", "-A"])
+    add.env = .Some(with_variables([("GIT_INDEX_FILE", index.clone())]))
+    let _ = run(add, "read ${from.path}")?
+    let tree = git_with_index(mirror, index, ["write-tree"])?.trim()
+    if tree == git(mirror, ["rev-parse", "$head^{tree}"])?.trim() { return .Some(own) }
+    let save = git_command(mirror, ["commit-tree", tree, "-p", head, "-m", "Local changes"])
+    // With fixed dates, the same files always make the same commit, so the store finds the earlier results.
+    save.env = .Some(with_variables([("GIT_AUTHOR_DATE", "@0 +0000"), ("GIT_COMMITTER_DATE", "@0 +0000")]))
+    let commit = run(save, "save ${from.path}")?.trim()
+    let _ = git(mirror, ["update-ref", "refs/commits/$commit", commit.clone()])?
+    own.commit = commit.clone()
+    .Some(own)
+}
+
+/// What the Minecraft source patches of project `i` apply to.
+priv fn source_base(world: World, i: u64) -> Base needs { Machine } fails { Problem } {
+    if i == 0 { base_sources(world)?.base() } else { fork_sources(world, i)?.base() }
+}
+
+priv fn resource_base(world: World, i: u64) -> Base needs { Machine } fails { Problem } {
+    if i == 0 { return base_resources(world.store, world.game)?.base() }
+    finished(world.store, resource_checkout(world.chain[i - 1].config), resource_base(world, i - 1)?)?.base()
+}
+
+/// The result of applying all patches of an upstream, kept in the store.
+priv fn finished(store: Store, checkout: Checkout, base: Base) -> Step needs { Machine } fails { Problem } {
+    let inputs: Vec<str> = ["1", base.key.clone(), checkout.name.clone(), folder_hash(checkout.patches)?, feature_hash(checkout.features)?]
+    store.step("finished", inputs) { dir =>
+        let there = checkout.clone()
+        there.dir = dir.clone()
+        there.rejects = "$dir/.git/rejects"
+        there.personal = false
+        let files = there.apply_files(base, .None, diffpatch.Options {}, true)?
+        if files is .Rejected || (there.features != "" && !there.apply_features(base, .None, true)?) { fail problem("the patches of ${checkout.name} don't apply. That has to be fixed there first") }
+    }?
+}
+
+/// The upstream's finished sources, with this project's access transformers and imports on top.
+priv fn fork_sources(world: World, i: u64) -> Step needs { Machine } fails { Problem } {
+    let config = world.chain[i].config
+    let mc = config.minecraft
+    let upstream = finished(world.store, source_checkout(world.chain[i - 1].config), source_base(world, i - 1)?)?
+    let transformers = access_transformers(mc)?
+    let imports = find_imports(mc, upstream.dir)?
+
+    let inputs: Vec<str> = ["1", config.name.clone(), upstream.key.clone(), imports.asked.clone(), std.text.join(imports.patched, "\n")]
+    if transformers != "" { inputs.push(world.transform_key(transformers)?) }
+    for library in world.chain[i].libraries { inputs.push(library.hash.clone()) }
+    world.store.step("sources", inputs) { dir =>
+        say("Preparing the Minecraft sources for ${config.name}")
+        let _ = git(dir, ["clone", "-q", upstream.dir.clone(), dir.clone()])?
+        if transformers != "" {
+            world.transform(transformers, upstream.dir, dir, "$dir/.git/at.cfg")?
+            commit_as(dir, "ATs", "${config.name} ATs")?
+        }
+        imports.add(world.store, world.chain[i].libraries, dir)?
+        commit_as(dir, "Imports", "${config.name} Imports")?
+    }?
+}
+
+/// What the patches of an upstream folder apply to: the folder as the upstream finished it.
+priv fn dir_base(world: World, i: u64, set: UpstreamDir) -> Base needs { Machine } fails { Problem } {
+    let upstream = world.chain[i - 1]
+    let repo = upstream.mirror.clone()
+    let parent = upstream.commit.clone()
+    let tree = "${upstream.commit}:${set.from}"
+    let key = "${upstream.commit} ${set.from}"
+    // A fork of a fork gets the folder with the first fork's patches.
+    for above in upstream.config.upstream_dirs {
+        if above.output != set.from { continue }
+        let step = finished(world.store, dir_checkout(upstream.config, above), dir_base(world, i - 1, above)?)?
+        repo = step.dir.clone()
+        parent = "refs/heads/main"
+        tree = "refs/heads/main^{tree}"
+        key = step.key.clone()
+    }
+    key = sha256_hex(std.bytes.of_str("1\n$key\n${std.text.join(set.exclude, "\n")}"))
+    let ref = "refs/papercut/$key"
+    if !has_ref(repo, ref) {
+        let lock = world.store.lock(key)?
+        defer std.sys.Fs.close_quiet(move lock)
+        // Another worktree can have made it while this one waited for the lock.
+        if has_ref(repo, ref) { return Base { repo, ref, tags: false, key } }
+        let index = "${world.store.scratch("index")?}/index"
+        defer discard(parent_of(index))
+        let _ = git_with_index(repo, index, ["read-tree", tree]) catch { _ => fail problem("${upstream.config.name} has no folder ${set.from}") }
+        for path in set.exclude {
+            let _ = git_with_index(repo, index, ["rm", "-q", "-r", "--cached", "--ignore-unmatch", "--", path.clone()])?
+        }
+        let written = git_with_index(repo, index, ["write-tree"])?.trim()
+        let commit = git(repo, ["commit-tree", written, "-p", parent, "-m", "Import repo from upstream"])?.trim()
+        let _ = git(repo, ["update-ref", ref.clone(), commit])?
+    }
+    Base { repo, ref, tags: false, key }
+}
+
+/// A finished file of the upstream, so with the upstream's own patch applied.
+priv fn upstream_file(world: World, i: u64, path: str) -> str needs { Machine } fails { Problem } {
+    let upstream = world.chain[i - 1]
+    for above in upstream.config.upstream_files {
+        if above.output != path { continue }
+        let old = upstream_file(world, i - 1, above.from)?
+        if !exists(above.patch) { return old }
+        let patch = read_text(above.patch)?
+        let done = diffpatch.patch_text(old, patch, diffpatch.Options {}) catch { e => fail problem("${above.patch}:${e.line}: ${e.message}") }
+        if done.rejects is .Some(_) { fail problem("${above.patch} doesn't apply. That has to be fixed in ${upstream.config.name} first") }
+        return done.text.to_str() ?? ""
+    }
+    let show = git_command(upstream.mirror, ["show", "${upstream.commit}:$path"])
+    let bytes = run_bytes(show, "read $path") catch { Problem { .. } => fail problem("${upstream.config.name} has no file $path") }
+    std.text.from_utf8(bytes) catch { Malformed { .. } => fail problem("$path in ${upstream.config.name} isn't UTF-8, so it can't be patched") }
+}

@@ -1,0 +1,62 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "papercut's config.json",
+  "description": "Your own settings for papercut on this machine.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "description": "Where editors find this schema.",
+      "type": "string"
+    },
+    "store": {
+      "description": "The full path of the folder for the store. The `PAPERCUT_STORE` variable goes before it.",
+      "type": "string"
+    },
+    "downloads": {
+      "description": "Goes before the project's own.",
+      "type": "object",
+      "properties": {
+        "cacheChangingModulesFor": {
+          "description": "How long to use a snapshot from a remote repository before looking for a newer one, like Gradle's setting with this name. Default: 24 hours.",
+          "type": "array",
+          "items": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "enum": [
+                "seconds",
+                "minutes",
+                "hours",
+                "days"
+              ]
+            }
+          ],
+          "minItems": 2,
+          "maxItems": 2,
+          "examples": [
+            [
+              10,
+              "minutes"
+            ]
+          ],
+          "additionalItems": false
+        },
+        "mirrors": {
+          "description": "What to download from instead: the start of a URL, and what takes its place.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^https://"
+          },
+          "propertyNames": {
+            "pattern": "^https://"
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

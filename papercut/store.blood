@@ -1,0 +1,114 @@
+namespace papercut
+
+/// Results shared by every checkout. Each is named by a hash of what went into it, so a result that
+/// exists is always the right one.
+pub struct Store {
+    pub root: str
+    /// `downloads` of the project in the current folder.
+    pub repositories: Vec<str> = []
+    pub snapshot_seconds: i64 = DAY_SECONDS
+}
+
+priv const DAY_SECONDS: i64 = 86400
+
+/// Versions of papercut that keep the store the same way share it. Change this when that changes, so
+/// an older papercut, which another project may still use, never reads something it can't.
+priv const STORE_FORMAT: str = "v1"
+
+/// `PAPERCUT_STORE`, then the user's own setting, then the usual place for caches.
+/// Both `papercutw` scripts look for it by themselves, so a change here has to go in them too.
+pub fn Store.open(user: User) -> Store needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var_non_empty("PAPERCUT_STORE") is .Some(root) { return Store { root: "$root/$STORE_FORMAT" } }
+    if user.store != "" { return Store { root: "${without_end(user.store, "/")}/$STORE_FORMAT" } }
+    let .Some(cache) = std.sys.cache_dir() else { fail problem("there's no home folder, so there's no place for the store. Set PAPERCUT_STORE") }
+    Store { root: "$cache/papercut/$STORE_FORMAT" }
+}
+
+/// Where `papercutw` keeps the versions it downloads. The scripts can't read the user's settings.
+priv fn versions_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PAPERCUT_STORE") is .Some(root) { return .Some("$root/bin") }
+    let cache = std.sys.cache_dir()?
+    .Some("$cache/papercut/bin")
+}
+
+/// The store, with a project's `downloads` settings.
+pub fn Store.open_for(user: User, config: Config) -> Store needs { std.sys.Env } fails { Problem } {
+    let store = Store.open(user)?
+    store.repositories = config.downloads.repositories.clone()
+    store.snapshot_seconds = config.downloads.cache_changing_modules_for.seconds
+    store
+}
+
+/// A finished step: its folder, and the key that later steps use as an input.
+pub struct Step { pub dir: str, pub key: str }
+
+/// Finds the result of a step, or makes it with `build`, which gets an empty folder to fill.
+/// `inputs` must cover everything that can change the result.
+pub fn Store.step(store: Store, name: str, inputs: [str], build: |str| -> () from { build } fails E) -> Step needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, E } {
+    let text = std.bytes.Bytes.new()
+    text.push_str(name)
+    for input in inputs { text.push_str("\n${input.len()}:$input") }
+    let key = std.enc.hex_32(std.crypto.sha256(text))
+    let dir = "${store.root}/steps/$name-${key[0..32]}"
+    if !exists(dir) {
+        let lock = store.lock(key)?
+        defer std.sys.Fs.close_quiet(move lock)
+        // Someone else may have made it while this waited for the lock.
+        if !exists(dir) {
+            let work = store.scratch(name)?
+            defer discard(work)
+            build(work)?
+            move_to(work, dir)?
+        }
+    }
+    mark_used(dir)
+    Step { dir, key }
+}
+
+pub fn Store.lock(store: Store, name: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    lock_file("${store.root}/locks/$name")?
+}
+
+/// Waits until nothing else holds this file's lock. Closing it releases the lock.
+priv fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    make_dir(parent_of(path))?
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow) catch { e => fail problem("can't open $path: ${reason(e)}") }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let free = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if free is .Ok(_) { return fd }
+    say("Waiting for another papercut to finish")
+    std.sys.Fs.lock(fd, .Exclusive) catch { e => fail problem("can't lock $path: ${reason(e)}") }
+    fd
+}
+
+/// An empty folder on the store's filesystem, so moving it into place is one rename. Its name is
+/// random because containers that share a store can have the same process IDs.
+pub fn Store.scratch(store: Store, name: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = "${store.root}/tmp/$name-${std.enc.hex_str(random_bytes(8)?)}"
+    make_dir(dir)?
+    dir
+}
+
+priv fn random_bytes(count: u64) -> Vec<u8> needs { std.sys.Random } fails { Problem } {
+    std.sys.Random.bytes(count) catch { _ => fail problem("the system has no random numbers") }
+}
+
+priv fn hash_file(path: str) -> str needs { std.sys.Fs } fails { Problem } { sha256_hex(read_bytes(path)?) }
+
+/// A hash of the names and contents of files.
+priv fn files_hash(dir: str, files: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let all = std.bytes.Bytes.new()
+    let hashes = map_each(files, 32) { file => try hash_file("$dir/$file") }?
+    for i in 0..files.len() { all.push_str("${files[i]}\n${hashes[i]}\n") }
+    sha256_hex(all)
+}
+
+priv fn folder_hash(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let files = files_under(dir)?
+    files_hash(dir, files)?
+}
+
+priv fn feature_hash(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let files = [leaf(path) for path in feature_patches(dir)?]
+    files_hash(dir, files)?
+}

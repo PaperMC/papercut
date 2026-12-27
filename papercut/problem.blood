@@ -1,0 +1,12 @@
+namespace papercut
+
+/// Something the person running papercut has to know about. It ends the command.
+@derive(Eq, Show)
+pub struct Problem { pub message: str }
+
+priv fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+/// Everything outside the program that papercut touches.
+pub bundle Machine = { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks, http.Client }
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }

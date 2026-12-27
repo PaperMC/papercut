@@ -1,0 +1,79 @@
+namespace papercut
+
+/// The version of the dev bundle format that papercut reads and writes. Userdev's Gradle plugin handles
+/// older ones itself. Raise it when a bundle needs a newer userdev, also in `PapercutDevBundle.java`.
+priv const BUNDLE_VERSION: str = "9"
+
+/// Every version of userdev reads this file first, so an old one can say it doesn't support the bundle.
+priv const BUNDLE_VERSION_FILE: str = "data-version.txt"
+priv const BUNDLE_INFO: str = "bundle.json"
+priv const BUNDLE_PAPERCLIP: str = "paperclip.jar"
+priv const BUNDLE_PATCHES: str = "patches"
+
+/// `bundle.json`. papercut itself only needs the Minecraft version, the rest is for other build tools.
+@derive(std.Json)
+priv struct Bundle { minecraft: str, mache: str, libraries: Libraries }
+
+/// All libraries with exact versions, as Gradle resolved them.
+@derive(std.Json)
+priv struct Libraries { compile: Vec<str>, runtime: Vec<str> }
+
+/// Makes a dev bundle. The classes are a Paperclip, and the sources are patches against mache's sources.
+pub fn World.dev_bundle(world: World, bundler: str, sources: [str], libraries: str, output: str) needs { Machine } fails { Problem } {
+    let pins = world.chain[0].pins.new
+    let .Some(mache) = pins.mache else { fail problem("papercut.lock has no mache") }
+    let listed = read_text(libraries)?
+    let info = Bundle {
+        minecraft: pins.minecraft.id.clone(),
+        mache: mache.name.clone(),
+        libraries: std.json.decode<Libraries>(listed) catch { e => fail problem("$libraries: ${e.format()}") },
+    }
+    write_file(output, pack_bundle(info, world.paperclip(bundler)?, world.source_patches(sources)?)?)?
+}
+
+priv fn pack_bundle(info: Bundle, paperclip: [u8], patches: [zip.Entry]) -> Vec<u8> fails { Problem } {
+    let zip = zip.Archive.new()
+    put_in_jar(mut zip, BUNDLE_VERSION_FILE, std.bytes.of_str(BUNDLE_VERSION), .Stored)?
+    put_in_jar(mut zip, BUNDLE_INFO, std.bytes.of_str(pretty_json(info)), .Deflated)?
+    put_in_jar(mut zip, BUNDLE_PAPERCLIP, paperclip, .Deflated)?
+    for entry in patches {
+        zip.put_entry(entry.clone()) catch { e => fail problem("can't add ${entry.path} to the dev bundle: ${std.text.show(e)}") }
+    }
+    zip.to_bytes()
+}
+
+/// Unpacks a dev bundle, or fails if it has another format version.
+priv fn unpack_bundle(path: str, to: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let zip = open_jar(path)?
+    let version = jar_text(zip, BUNDLE_VERSION_FILE)?.trim()
+    if version != BUNDLE_VERSION { fail problem("$path is a dev bundle of version $version, and papercut only reads version $BUNDLE_VERSION") }
+    unpack(zip, to) { _ => true }?
+}
+
+priv fn bundle_info(folder: str) -> Bundle needs { std.sys.Fs } fails { Problem } {
+    let text = read_text("$folder/$BUNDLE_INFO")?
+    std.json.decode<Bundle>(text) catch { e => fail problem("the dev bundle's $BUNDLE_INFO: ${e.format()}") }
+}
+
+/// A patch for every file that differs from mache's, and the whole file if mache doesn't have it.
+priv fn World.source_patches(world: World, sources: [str]) -> Vec<zip.Entry> needs { Machine } fails { Problem } {
+    let mache = "${mache_sources(world.store, world.recipe, world.game, world.java()?)?.dir}/java"
+    let files: Vec<Pair> = []
+    for folder in sources {
+        for file in files_under(folder)? {
+            if file.ends_with(".java") { files.push(Pair { file: file.clone(), old: "$mache/$file", new: "$folder/$file" }) }
+        }
+    }
+    let entries: Vec<zip.Entry> = []
+    for made in move map_each(files, 16, { file => try source_patch(file) })? {
+        if move made is .Some(entry) { entries.push(move entry) }
+    }
+    entries
+}
+
+priv fn source_patch(file: Pair) -> Option<zip.Entry> needs { std.sys.Fs } fails { Problem } {
+    if !exists(file.old) { return .Some(compress("$BUNDLE_PATCHES/${file.file}", read_bytes(file.new)?)?) }
+    // These patches aren't kept in Git, so full line numbers in the headers don't cause extra changes.
+    let .Some(patch) = diff_one(file)? else { return .None }
+    .Some(compress("$BUNDLE_PATCHES/${file.file}.patch", patch)?)
+}

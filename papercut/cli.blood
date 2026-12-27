@@ -1,0 +1,158 @@
+namespace papercut
+
+/// The toolkit behind Paper, its forks and their plugins: Minecraft's sources, patches, Paperclips and dev bundles
+@derive(cli.Command)
+@cli.Command(name: "papercut")
+pub enum Cli {
+    @cli.Command(help: "Set up what the patches go on, and apply them")
+    Apply {
+        targets: TargetArgs,
+        @cli.Command(last_wins: true, default_missing: "0.5", value_name: "SCORE", help: "Also place hunks whose surrounding code changed. --fuzzy=SCORE sets how similar it has to be, from 0 to 1 (default: 0.5). Only for source, folder and single file patches")
+        fuzzy: Option<Score>,
+        downloads: DownloadArgs,
+    },
+    @cli.Command(help: "Apply file patches with 3-way merges, and move the ones that fail to the rejected folder")
+    ApplyOrMove {
+        @cli.Command(positional: true, value_name: "TARGET", help: "sources, or a folder in upstreamDirs, such as paper-api")
+        targets: Vec<str>,
+        downloads: DownloadArgs,
+    },
+    @cli.Command(help: "Turn the commits back into patches")
+    Rebuild {
+        targets: TargetArgs,
+        downloads: DownloadArgs,
+    },
+    @cli.Command(help: "Move uncommitted changes into the file patches")
+    Fixup {
+        @cli.Command(positional: true, value_name: "TARGET", help: "sources, resources, or a folder in upstreamDirs, such as paper-api")
+        targets: Vec<str>,
+        downloads: DownloadArgs,
+    },
+    @cli.Command(help: "Share the work on rejected patches during a Minecraft update")
+    Roulette(RouletteCommand),
+    @cli.Command(help: "Write the schema of papercut.json, which editors use, to papercut/schema.json")
+    Schema,
+    @cli.Command(help: "Write the papercutw scripts, and the schema of the papercut they run")
+    Wrapper {
+        @cli.Command(positional: true, value_name: "VERSION", help: "The version of papercut they run, or this one")
+        version: Option<str>,
+        @cli.Command(hidden: true, help: "Only write what this papercut has in it: the scripts and the schema")
+        own_files: bool,
+    },
+    @cli.Command(help: "Write what mache's Gradle build needs to papercut/local. Run by the Gradle plugin")
+    Gradle { downloads: DownloadArgs },
+    @cli.Command(help: "Write Mojang's server jar with its libraries inside, for Paperclip. Run by Gradle")
+    ServerJar(OutputArgs),
+    @cli.Command(help: "Make a Paperclip from a bundler jar. Run by Gradle")
+    Paperclip {
+        @cli.Command(value_name: "JAR", help: "The bundler jar, with the server and all of its libraries")
+        bundler: str,
+        out: OutputArgs,
+    },
+    @cli.Command(help: "Write Minecraft's own jar, without its libraries, for source generators. Run by Gradle")
+    MinecraftJar(OutputArgs),
+    @cli.Command(help: "Make a dev bundle. Run by Gradle")
+    DevBundle {
+        @cli.Command(value_name: "JAR", help: "The bundler jar, with the server and all of its libraries")
+        bundler: str,
+        @cli.Command(long: "source", value_name: "FOLDER", help: "A folder with the project's sources. Can be given more than once")
+        sources: Vec<str>,
+        @cli.Command(value_name: "JSON", help: "The libraries to compile against and to run with, as in bundle.json")
+        libraries: str,
+        out: OutputArgs,
+    },
+    @cli.Command(help: "Make the server jar for plugins from a dev bundle, and print where it is. Run by the userdev Gradle plugin")
+    Userdev(DevFiles),
+    @cli.Command(help: "Print the licenses of papercut and the projects it has code from")
+    Licenses,
+}
+
+@derive(cli.Command)
+pub struct TargetArgs {
+    @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, or all of them: minecraft, sources, resources, files (sources and resources), features, single-files (upstreamFiles), or a folder in upstreamDirs, such as paper-api, paper-api:files or paper-api:features")
+    pub targets: Vec<str>
+}
+
+@derive(cli.Command, Copy)
+pub struct DownloadArgs {
+    @cli.Command(help: "Look for newer builds of snapshot versions now")
+    pub refresh_dependencies: bool
+}
+
+@derive(cli.Command)
+pub struct OutputArgs {
+    @cli.Command(value_name: "PATH", help: "Where to write it")
+    pub output: str
+}
+
+/// Every one takes the patches it's about, which can be left out if the project has only one set.
+@derive(cli.Command)
+pub enum RouletteCommand {
+    @cli.Command(help: "Show the patches and who works on them")
+    List {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+        @cli.Command(help: "Only patches in this state")
+        state: Option<RouletteState>,
+        @cli.Command(help: "Only patches of users with this in their name")
+        user: Option<str>,
+        @cli.Command(help: "Only patches with this in their path")
+        path: Option<str>,
+    },
+    @cli.Command(help: "Pick patches to work on, and apply them")
+    Apply {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+        @cli.Command(help: "How many, from one package (default: 5). With ! after the number, other packages fill it up. Or the paths of patches, with commas between them")
+        select: Option<Selection>,
+        @cli.Command(help: "Apply the patches you have again")
+        reapply_patches: bool,
+        @cli.Command(help: "Don't ask if the picked patches are fine")
+        accept: bool,
+    },
+    @cli.Command(help: "Give your patches back")
+    Cancel {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+        @cli.Command(value_name: "PATH", help: "Only this one")
+        patch: Option<str>,
+        @cli.Command(help: "Even if it's not one of yours")
+        force: bool,
+    },
+    @cli.Command(help: "Mark your patches as done, and remove them from the rejected folder")
+    Finish {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+    },
+    @cli.Command(help: "Put all rejected patches on the server, for everyone")
+    Push {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+    },
+    @cli.Command(help: "Remove the whole list from the server, for everyone")
+    Clear {
+        @cli.Command(positional: true, value_name: "TARGET", help: "Which patches, if the project has more than one set")
+        target: Option<str>,
+    },
+}
+
+pub fn RouletteCommand.target(command: RouletteCommand) -> Option<str> {
+    match command {
+        .List { target, .. } | .Apply { target, .. } | .Cancel { target, .. } | .Finish { target } | .Push { target } | .Clear { target } => target.clone(),
+    }
+}
+
+/// How similar the code around a hunk has to be, from 0 to 1.
+@derive(Copy)
+pub struct Score { pub value: f32 }
+
+impl cli.Value for Score {
+    fn kind() -> cli.Kind { .One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = texts[texts.len() - 1].clone()
+        let value = std.num.parse_f32(text) ?? -1.0f32
+        if !(value >= 0.0f32 && value <= 1.0f32) { fail cli.ValueError { text, expected: "a number from 0 to 1" } }
+        Score { value }
+    }
+    fn choices() -> Vec<str> { [] }
+}

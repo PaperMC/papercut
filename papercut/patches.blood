@@ -1,0 +1,127 @@
+namespace papercut
+
+/// How many hunks fit, and how.
+@derive(Copy)
+pub struct Applied { exact: u64 = 0, moved: u64 = 0, fuzzy: u64 = 0, rejected: u64 = 0 }
+
+pub fn Applied.hunks(a: Applied) -> u64 { a.exact + a.moved + a.fuzzy + a.rejected }
+
+pub fn Applied.summary(a: Applied) -> str {
+    "${a.hunks() - a.rejected} of ${a.hunks()} hunks: ${a.exact} exact, ${a.moved} moved, ${a.fuzzy} fuzzy"
+}
+
+priv struct Job { patch: str, source: str, reject: str, options: diffpatch.Options }
+
+priv fn apply_one(job: Job) -> Applied needs { std.sys.Fs } fails { Problem } {
+    let text = read_text(job.patch)?
+    let there = exists(job.source)
+    let old = if there { read_text(job.source)? } else { "" }
+    let done = diffpatch.patch_text(old, text, job.options) catch { e => fail problem("${job.patch}:${e.line}: ${e.message}") }
+    // If the file is gone, for example because Minecraft removed it, every hunk is rejected.
+    if there || done.creates {
+        if done.deletes && done.rejects is .None { remove(job.source)? } else { write_file(job.source, done.text)? }
+    }
+    if job.reject != "" && done.rejects is .Some(rejects) { write_file(job.reject, rejects)? }
+
+    let count = Applied {}
+    for outcome in done.outcomes {
+        match outcome {
+            .Exact => { count.exact += 1 },
+            .Rejected => { count.rejected += 1 },
+            .Offset { .. } => { count.moved += 1 },
+            .Access | .Fuzzy { .. } => { count.fuzzy += 1 },
+        }
+    }
+    count
+}
+
+/// Applies a folder of file patches. Hunks that don't fit go to `rejects`, unless that's empty, and
+/// the rest still apply.
+priv fn apply_patches(patches: str, sources: str, rejects: str, options: diffpatch.Options) -> Applied needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    if rejects != "" { remove(rejects)? }
+    let jobs: Vec<Job> = []
+    for file in files_under(patches)? {
+        let source = std.text.strip_suffix(file, ".patch") catch { NotFound {} => continue }
+        jobs.push(Job { patch: "$patches/$file", source: "$sources/$source", reject: if rejects == "" { "" } else { "$rejects/$file.rej" }, options })
+    }
+    let total = Applied {}
+    for one in map_each(jobs, 4, { job => try apply_one(job) })? {
+        total.exact += one.exact
+        total.moved += one.moved
+        total.fuzzy += one.fuzzy
+        total.rejected += one.rejected
+    }
+    total
+}
+
+priv struct Pair { file: str, old: str, new: str }
+
+/// The patch for one file, or nothing when both sides are the same.
+priv fn diff_one(p: Pair) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Problem } {
+    let old: Option<str> = if exists(p.old) { .Some(read_text(p.old)?) } else { .None }
+    let new: Option<str> = if exists(p.new) { .Some(read_text(p.new)?) } else { .None }
+    diff_file(p.file, old, new, .Full)
+}
+
+/// The patch between two versions of a file, either of which can be missing.
+priv fn diff_file(file: str, old: Option<str>, new: Option<str>, header: diffpatch.Header) -> Option<Vec<u8>> {
+    let .Some(patch) = diffpatch.diff_text(file, old, new, 3, header) else { return .None }
+    .Some(std.bytes.Bytes.into_vec(move patch))
+}
+
+/// Rewrites a folder of file patches from the differences between the `base` and `file` commits. The
+/// working files aren't touched.
+priv fn rebuild_from_git(dir: str, patches: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Problem } {
+    // `:<mode> <mode> <blob> <blob> <change>`, then the file
+    let parts = git(dir, ["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "-z", "base", "file"])?.split("\0")
+    let changed: Vec<str> = []
+    let blobs: Vec<str> = []
+    for i in 0..parts.len() / 2 {
+        let file = parts[2 * i + 1]
+        if IGNORED.any({ prefix => file.starts_with(prefix) }) { continue }
+        let words = parts[2 * i].split(" ")
+        changed.push(file.clone())
+        blobs.push(words[2].clone())
+        blobs.push(words[3].clone())
+    }
+    let texts = read_blobs(dir, blobs)?
+    let pairs = [Texts { file: changed[i].clone(), old: texts[2 * i].clone(), new: texts[2 * i + 1].clone() } for i in 0..changed.len()]
+    let made = map_each(pairs, 16) { p => .Ok(diff_file(p.file, p.old, p.new, .Auto)) }?
+    save_patches(patches, changed, made)?
+}
+
+/// Files that never get patches: structures, which are binary, and Mojang's empty `.mcassetsroot` files.
+priv const IGNORED: [str; 3] = ["data/minecraft/structure", "data/.mc", "assets/.mc"]
+
+/// A file in two commits. It can be missing from one.
+priv struct Texts { file: str, old: Option<str>, new: Option<str> }
+
+/// Makes a folder hold exactly these patches, and returns how many there are. `made[i]` is the patch for
+/// `files[i]`, or nothing if the file didn't change.
+priv fn save_patches(patches: str, files: [str], made: [Option<Vec<u8>>]) -> u64 needs { std.sys.Fs } fails { Problem } {
+    let names: Set<str> = Set.new()
+    for i in 0..files.len() { if made[i] is .Some(_) { names.insert("${files[i]}.patch") } }
+    for file in files_under(patches)? {
+        if !names.contains(file) { remove("$patches/$file")? }
+    }
+    for i in 0..files.len() {
+        let .Some(patch) = made[i] else { continue }
+        let path = "$patches/${files[i]}.patch"
+        if !exists(path) || read_bytes(path)? != patch { write_file(path, patch)? }
+    }
+    names.len()
+}
+
+/// Writes one Git-format patch per file from the `file` commit.
+priv fn rebuild_git_patches(c: Checkout) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.tasks.Tasks } fails { Problem } {
+    let files = [file.clone() for file in git(c.dir, ["diff-tree", "--name-only", "--no-commit-id", "-r", "-z", "file"])?.split("\0") if file != ""]
+    let git = plain_git(c.dir, ["format-patch", "--diff-algorithm=myers", "--full-index", "--no-signature", "--no-stat", "--no-numbered", "-1", "file", "--stdout", "--"])
+    let made = map_each(files, 4) { file => try git_patch(git, file) }?
+    save_patches(c.patches, files, made)?
+}
+
+priv fn git_patch(format_patch: std.sys.Command, file: str) -> Option<Vec<u8>> needs { std.sys.Process } fails { Problem } {
+    let git = format_patch.clone()
+    git.args.push(file.clone())
+    .Some(run_bytes(git, "make the patch for $file")?)
+}

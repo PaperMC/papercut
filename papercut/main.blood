@@ -1,0 +1,140 @@
+namespace papercut
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
+    provide {
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        // A project's Maven repository can be on a private network.
+        http.Client.Reactor(http.ClientReactorConfig { allow_private_ips: true }),
+        http.Client.Redirects(http.RedirectConfig {}),
+        http.Client.Retry(http.RetryConfig.backoff(http.BackoffOptions {})),
+    } {
+        let command = command_line() catch { usage => return cli.report(move usage) }
+        start(move command) catch { Problem { message } => { say("papercut: $message"); 1 } }
+    }
+}
+
+priv fn command_line() -> Cli needs { std.sys.Env } fails { cli.Usage } {
+    cli.Command.decode<Cli>(cli.match_env_bytes(command_spec())?, cli.ROOT_CMD)?
+}
+
+priv fn command_spec() -> cli.Spec {
+    cli.with_version(cli.describe<Cli>("papercut"), full_version())
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { Problem } { print_text("$text\n")? }
+
+priv fn print_text(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out(text) catch { _ => fail problem("can't write to the output") }
+}
+
+/// What to work on. No targets means everything.
+pub struct Request { targets: Vec<str>, options: diffpatch.Options, user: User = User {}, refresh: bool = false }
+
+/// The project's settings, with what the user and the command line change.
+pub fn Request.config(request: Request) -> Config needs { std.sys.Fs } fails { Problem } {
+    let config = load_config()?
+    if request.user.downloads.cache_changing_modules_for is .Some(period) { config.downloads.cache_changing_modules_for = period }
+    if request.refresh { config.downloads.cache_changing_modules_for = Period { seconds: 0 } }
+    config
+}
+
+/// Runs a command with the user's own settings.
+priv fn start(move command: Cli) -> u8 needs { Machine } fails { Problem } {
+    let user = load_user()?
+    let uses_store = !(command is .Schema || command is .Licenses || command is .Wrapper { .. })
+    let result = provide { Mirrors(user) } { execute(move command, user) catch { Problem { message } => fail problem(user.explain(message)) } }
+    // The command itself worked, so a failed cleanup doesn't change the exit code.
+    if uses_store { try { clean_up(user)? } catch { Problem { message } => say("Couldn't clean up the store: $message") } }
+    result
+}
+
+priv fn clean_up(user: User) needs { Machine } fails { Problem } {
+    Store.open(user)?.clean_up()?
+    if versions_dir() is .Some(versions) && (try std.sys.Process.self_path()) is .Ok(running) { clean_up_versions(versions, running)? }
+}
+
+priv fn execute(move command: Cli, user: User) -> u8 needs { Machine } fails { Problem } {
+    match move command {
+        .Apply { targets, fuzzy, downloads } => {
+            let options = match fuzzy {
+                .Some(score) => diffpatch.Options { mode: .Fuzzy, min_score: score.value },
+                .None => diffpatch.Options {},
+            }
+            apply(Request.new(targets.targets, downloads, user, options))?
+        },
+        .ApplyOrMove { targets, downloads } => apply_or_move(Request.new(targets, downloads, user, diffpatch.Options {}))?,
+        .Rebuild { targets, downloads } => rebuild(Request.new(targets.targets, downloads, user, diffpatch.Options {}))?,
+        .Fixup { targets, downloads } => fixup(Request.new(targets, downloads, user, diffpatch.Options {}))?,
+        .Roulette(roulette) => run_roulette(move roulette, user)?,
+        .Wrapper { version, own_files } => { if own_files { write_own_files()? } else { write_wrapper(version ?? VERSION)? }; 0 },
+        .Schema => { write_schema()?; 0 },
+        .Licenses => { print_text(LICENSES)?; 0 },
+        .Gradle { downloads } => prepare_gradle(Request.new([], downloads, user, diffpatch.Options {}))?,
+        .ServerJar(args) => { copy_out(open_for_gradle(user)?.server_jar()?, args.output)?; 0 },
+        .Paperclip { bundler, out } => { write_file(out.output, open_for_gradle(user)?.paperclip(bundler)?)?; 0 },
+        .MinecraftJar(args) => { copy_out(open_for_gradle(user)?.game.jar, args.output)?; 0 },
+        .DevBundle { bundler, sources, libraries, out } => { open_for_gradle(user)?.dev_bundle(bundler, sources, libraries, out.output)?; 0 },
+        .Userdev(files) => { print_line(dev_server(Store.open(user)?, move files)?)?; 0 },
+    }
+}
+
+pub fn Request.new(targets: Vec<str>, downloads: DownloadArgs, user: User, options: diffpatch.Options) -> Request {
+    Request { targets: [without_end(target, "/") for target in targets], options, user: user.clone(), refresh: downloads.refresh_dependencies }
+}
+
+/// One command at a time in a checkout. Other worktrees have their own lock.
+pub fn Request.lock(request: Request) -> std.os.Fd needs { Machine } fails { Problem } {
+    Store.open(request.user)?.lock("checkout-${sha256_hex(std.bytes.of_str(absolute(".")?))[0..32]}")?
+}
+
+priv fn apply(request: Request) -> u8 needs { Machine } fails { Problem } {
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    apply_project(config, request)?
+}
+
+priv fn apply_or_move(request: Request) -> u8 needs { Machine } fails { Problem } {
+    if request.targets.len() == 0 { fail problem("apply-or-move needs a target, such as sources") }
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    move_project(config, request)?
+}
+
+priv fn rebuild(request: Request) -> u8 needs { Machine } fails { Problem } {
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    rebuild_project(config, request)?
+}
+
+priv fn fixup(request: Request) -> u8 needs { Machine } fails { Problem } {
+    if request.targets.len() == 0 { fail problem("fixup needs a target, such as sources") }
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    for task in file_plan(config, request.targets, "fixup", { task => !(task is .Features || task is .DirFeatures(_) || task is .SingleFiles) })? {
+        config.checkout(task).fixup()?
+    }
+    0
+}
+
+priv fn prepare_gradle(request: Request) -> u8 needs { Machine } fails { Problem } {
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    if !is_mache(config) { fail problem("only mache's Gradle build needs files from papercut") }
+    let store = Store.open_for(request.user, config)?
+    let pins = Pins.open("papercut.lock")?
+    let _ = read_recipe(store, mut pins, config.minecraft)?
+    pins.save()?
+    write_for_gradle(config, store, pins.new.minecraft)?
+    0
+}
+
+priv fn load_config() -> Config needs { std.sys.Fs } fails { Problem } {
+    if !exists(CONFIG) { fail problem("there's no $CONFIG here") }
+    read_config(CONFIG, read_text(CONFIG)?)?
+}

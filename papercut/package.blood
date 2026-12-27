@@ -1,0 +1,14 @@
+/// The papercut command.
+Package {
+    name: "papercut"
+    entry: "papercut.main"
+    deps: [
+        Dep { name: "bsdiff", caps: [] }
+        Dep { name: "diffpatch", caps: [] }
+        // FFI is for the one macOS call it makes
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "zip", source: .Blood, caps: [] }
+        Dep { name: "xml", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

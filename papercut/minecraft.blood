@@ -1,0 +1,226 @@
+namespace papercut
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct VersionInfo { downloads: VersionDownloads, libraries: Vec<Library>, java_version: JavaVersion, asset_index: AssetIndex }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct JavaVersion { major_version: i64 }
+
+/// The list of the client's sounds, languages and so on.
+@derive(std.Json)
+priv struct AssetIndex { id: str, url: str, sha1: str }
+
+@derive(std.Json)
+priv struct VersionDownloads { client: Download, server: Download }
+
+@derive(std.Json)
+pub struct Download { url: str, sha1: str }
+
+@derive(std.Json)
+pub struct Library { name: str, downloads: LibraryDownloads }
+
+@derive(std.Json)
+pub struct LibraryDownloads { artifact: Download }
+
+pub fn Download.remote(d: Download) -> Remote { Remote { url: d.url.clone(), algorithm: .Sha1, hash: d.sha1.clone() } }
+
+/// Minecraft as Mojang ships it: one jar of classes and resources, and the libraries it needs.
+pub struct Vanilla {
+    jar: str
+    libraries: Vec<str>
+    /// Changes when the jar or any library does.
+    key: str
+}
+
+/// Mojang's description of a version: its jars and libraries.
+priv fn version_info(store: Store, version: LockedVersion) -> VersionInfo needs { Machine } fails { Problem } {
+    let file = store.fetch([Remote { url: version.url.clone(), algorithm: .Sha1, hash: version.sha1.clone() }])?
+    let text = read_text(file[0])?
+    std.json.decode<VersionInfo>(text) catch { e => fail problem("Mojang's version file: ${e.format()}") }
+}
+
+priv fn vanilla(store: Store, version: LockedVersion, side: str) -> Vanilla needs { Machine } fails { Problem } {
+    let info = version_info(store, version)?
+
+    if side == "client" {
+        // The client jar doesn't list its libraries, but Mojang's version file does. Natives for every
+        // system are kept, so the result doesn't depend on who runs this.
+        let files: Vec<Remote> = [info.downloads.client.remote()]
+        for library in info.libraries { files.push(library.downloads.artifact.remote()) }
+        let paths = store.fetch(files)?
+        return Vanilla { jar: paths[0].clone(), libraries: paths.slice(1, paths.len()), key: version.sha1.clone() }
+    }
+
+    // The server jar has the real jar and its libraries packed inside.
+    let outer = store.fetch([info.downloads.server.remote()])?
+    let step = store.step("server", ["1", info.downloads.server.sha1.clone()]) { dir =>
+        let jar = open_jar(outer[0])?
+        let versions = bundled(jar, VERSIONS)?
+        if versions.len() != 1 { fail problem("the server jar should hold one version, not ${versions.len()}") }
+        unpack(jar, dir) { path => path.starts_with("META-INF/libraries/") || path == "META-INF/versions/${versions[0]}" }?
+        move_to("$dir/META-INF/versions/${versions[0]}", "$dir/server.jar")?
+        write_file("$dir/libraries.txt", std.bytes.of_str(std.text.join(bundled(jar, LIBRARIES)?, "\n")))?
+    }?
+    let names = read_text("${step.dir}/libraries.txt")?.lines()
+    Vanilla { jar: "${step.dir}/server.jar", libraries: ["${step.dir}/META-INF/libraries/$name" for name in names], key: step.key }
+}
+
+/// The Maven coordinates of Minecraft's libraries.
+priv fn library_names(store: Store, version: LockedVersion, side: str) -> Vec<str> needs { Machine } fails { Problem } {
+    let info = version_info(store, version)?
+    if side == "client" { return [library.name.clone() for library in info.libraries] }
+    let outer = store.fetch([info.downloads.server.remote()])?
+    [library.id.clone() for library in bundled_list(open_jar(outer[0])?, LIBRARIES)?]
+}
+
+priv const VERSIONS: str = "versions"
+priv const LIBRARIES: str = "libraries"
+
+/// A line in one of the lists a bundler jar has of its versions and libraries. The path is inside the list's folder.
+priv struct Bundled { hash: str, id: str, path: str }
+
+/// The paths in one of the bundler's lists.
+priv fn bundled(jar: zip.Archive, list: str) -> Vec<str> fails { Problem } { [one.path.clone() for one in bundled_list(jar, list)?] }
+
+priv fn bundled_list(jar: zip.Archive, list: str) -> Vec<Bundled> fails { Problem } {
+    let out: Vec<Bundled> = []
+    for line in jar_text(jar, "META-INF/$list.list")?.lines() {
+        if line == "" { continue }
+        let columns = line.split("\t")
+        if columns.len() != 3 { fail problem("META-INF/$list.list has a line papercut doesn't understand: $line") }
+        out.push(Bundled { hash: columns[0].clone(), id: columns[1].clone(), path: columns[2].clone() })
+    }
+    out
+}
+
+priv fn java_program() -> str { if std.os.windows() { "java.exe" } else { "java" } }
+
+/// A JDK, and its exact version and vendor, which decompiled code can depend on.
+pub struct Java { program: str, version: str }
+
+/// Where Gradle writes the folder of the project's JDK while it configures the project.
+priv const JDK_FILE: str = "papercut/local/jdk"
+
+/// The JDK of the project in the current folder. Gradle picks it, and papercut only asks when what
+/// Gradle wrote last time is missing or gone.
+pub fn Config.java(config: Config) -> Java needs { Machine } fails { Problem } {
+    if written_java()? is .Some(java) { return java }
+    // Gradle can't load a fork's projects before they have their build files.
+    for file in config.upstream_files {
+        if !exists(file.output) { fail problem("Gradle needs ${file.output} to pick the JDK. Run `./papercutw apply single-files` first") }
+    }
+    let wrapper = if std.os.windows() { "gradlew.bat" } else { "gradlew" }
+    let .Some(gradlew) = find_up(wrapper)? else { fail problem("there's no $wrapper here to ask for the project's JDK") }
+    say("Asking Gradle for the project's JDK")
+    // Any task does. A cached configuration wouldn't write the file again.
+    let help = command(gradlew, ["-q", "--no-configuration-cache", ":help"])
+    // mache's build can run papercut too. Another version would wait for this one to finish.
+    if (try std.sys.Process.self_path()) is .Ok(running) { help.env = .Some(with_variables([("PAPERCUT_BINARY", running)])) }
+    let _ = run(help, "ask for the project's JDK")?
+    let .Some(java) = written_java()? else { fail problem("Gradle didn't write a JDK to $JDK_FILE. It may not have found one for the project's toolchain") }
+    java
+}
+
+/// The full path of a file in this folder, or in the closest one above it.
+priv fn find_up(name: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    let folder = absolute(".")?
+    loop {
+        let file = std.path.join(folder, name)
+        if exists(file) { return .Some(file) }
+        folder = std.path.parent(folder) catch { NotFound {} => return .None }
+    }
+}
+
+priv fn written_java() -> Option<Java> needs { std.sys.Fs } fails { Problem } {
+    if !exists(JDK_FILE) { return .None }
+    java_at(read_text(JDK_FILE)?.trim())
+}
+
+/// The JDK in a folder. Every JDK describes itself in `release`, so there's no need to start one to
+/// ask. Anything without that file isn't a JDK.
+priv fn java_at(home: str) -> Option<Java> needs { std.sys.Fs } {
+    let program = "$home/bin/${java_program()}"
+    let release = std.sys.Fs.read_text("$home/release") catch { std.sys.IoError { .. } | Malformed { .. } => return .None }
+    let version = jdk_version(release)
+    if version == "" || !exists(program) { return .None }
+    .Some(Java { program, version })
+}
+
+/// The exact version and the vendor in a JDK's `release` file, or nothing.
+priv fn jdk_version(release: str) -> str {
+    let values: Map<str, str> = Map.new()
+    for line in release.lines() {
+        let parts = line.split("\"")
+        if parts.len() > 1 { values.insert(parts[0].clone(), parts[1].clone()) }
+    }
+    // Old JDKs don't have the runtime version.
+    let version = values.get("JAVA_RUNTIME_VERSION=") ?? values.get("JAVA_VERSION=") ?? ""
+    if version == "" { "" } else { "$version ${values.get("IMPLEMENTOR=") ?? ""}" }
+}
+
+/// Everything that decides what codebook makes.
+priv fn codebook_inputs(recipe: Recipe, game: Vanilla, java: Java) -> Vec<str> {
+    let out: Vec<str> = ["1", game.key.clone(), recipe.codebook.hash.clone(), recipe.constants.hash.clone(), java.version.clone()]
+    out.append_cloned(recipe.codebook_args)
+    out
+}
+
+/// Runs codebook, which leaves Minecraft's classes, with names for parameters and constants, as `named.jar`.
+priv fn run_codebook(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> Step needs { Machine } fails { Problem } {
+    store.step("codebook", codebook_inputs(recipe, game, java)) { out =>
+        say("Running codebook")
+        let tools = store.fetch([recipe.codebook.clone(), recipe.constants.clone()])?
+        let args: Vec<str> = ["-Xmx2G", "-jar", tools[0].clone()]
+        for arg in recipe.codebook_args {
+            args.push(arg
+                .replace("{tempDir}", "$out/tmp")
+                .replace("{constantsFile}", tools[1])
+                .replace("{output}", "$out/named.jar")
+                .replace("{input}", game.jar)
+                .replace("{inputClasspath}", std.text.join(game.libraries, path_separator())))
+        }
+        make_dir("$out/tmp")?
+        let _ = run(command(java.program, args), "run codebook")?
+        remove("$out/tmp")?
+    }?
+}
+
+/// Runs codebook and decompiles Minecraft. The result has every source file in a `java` folder.
+priv fn decompile(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> Step needs { Machine } fails { Problem } {
+    let decompiler = recipe.decompiler
+    let source_inputs: Vec<str> = ["1", decompiler.hash.clone(), java.version.clone()]
+    source_inputs.append_cloned(recipe.decompiler_args)
+    // What the first step will make is known from its inputs, so a finished result needs neither.
+    source_inputs.append_move(codebook_inputs(recipe, game, java))
+
+    store.step("decompile", source_inputs) { dir =>
+        let named = run_codebook(store, recipe, game, java)?
+        say("Decompiling")
+        let tools = store.fetch([decompiler.clone()])?
+        let settings = std.text.join(["--add-external=$library" for library in game.libraries], "\n")
+        write_file("$dir/settings.txt", std.bytes.of_str(settings))?
+        let args: Vec<str> = ["-Xmx4G", "-cp", tools[0].clone(), "org.jetbrains.java.decompiler.main.decompiler.ConsoleDecompiler"]
+        args.append_cloned(recipe.decompiler_args)
+        args.append_move(["-cfg", "$dir/settings.txt", "${named.dir}/named.jar", "$dir/sources.jar"])
+        let _ = run(command(java.program, args), "decompile")?
+        unpack(open_jar("$dir/sources.jar")?, "$dir/java") { path => path.ends_with(".java") }?
+        remove("$dir/sources.jar")?
+        remove("$dir/settings.txt")?
+    }?
+}
+
+/// Whether a file in the jar belongs to the resources: everything that isn't code. Paper keeps `META-INF`,
+/// mache doesn't. Mojang's signature is left out, because Java won't load changed classes next to it.
+priv fn is_resource(path: str, meta: bool) -> bool {
+    if path.ends_with(".class") { return false }
+    if !path.starts_with("META-INF/") { return true }
+    meta && !path.ends_with(".SF") && !path.ends_with(".RSA")
+}
+
+priv fn resources(store: Store, game: Vanilla, meta: bool) -> Step needs { Machine } fails { Problem } {
+    store.step("resources", [if meta { "3 with META-INF" } else { "1" }, game.key.clone()]) { dir =>
+        unpack(open_jar(game.jar)?, dir) { path => is_resource(path, meta) }?
+    }?
+}

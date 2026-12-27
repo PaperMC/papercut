@@ -1,0 +1,114 @@
+namespace bsdiff
+
+/// Bytes that look random, but are the same every time. `kinds` is how many different ones there are.
+fn some_bytes(count: u64, kinds: u64, seed: u64) -> Vec<u8> {
+    let state = seed
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        state = (state * 1103515245 + 12345) % 2147483648
+        out.push((state / 65536 % kinds).to_u8())
+    }
+    out
+}
+
+/// Makes the new file from the old one and the steps, like Paperclip does.
+priv fn applied(old: [u8], new: [u8], steps: [Step]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for step in steps {
+        for i in 0..step.similar {
+            let change = new[step.new + i].wrapping_sub(old[step.old + i])
+            out.push(old[step.old + i].wrapping_add(change))
+        }
+        let from = step.new + step.similar
+        out.push_bytes(new[from..from + step.added])
+    }
+    out
+}
+
+priv fn is_patched(old: [u8], new: [u8]) -> bool needs { std.tasks.Tasks } { applied(old, new, steps_between(old, new)) == new }
+
+test "steps cover the whole new file" {
+    provide { std.tasks.PoolTasks } {
+        let old = some_bytes(20000, 200, 1)
+        let new: Vec<u8> = []
+        new.push_bytes(old[9000..])
+        new.push_bytes(b"something new in between")
+        new.push_bytes(old[..12000])
+        let steps = steps_between(old, new)
+        assert applied(old, new, steps) == new
+        let added: u64 = 0
+        for step in steps { added += step.added }
+        assert steps.len() <= 3 && added <= 30
+    }
+}
+
+test "empty files" {
+    provide { std.tasks.PoolTasks } {
+        let none: Vec<u8> = []
+        let some = b"abc".to_vec()
+        assert steps_between(some, none).len() == 0
+        assert applied(none, some, steps_between(none, some)) == some
+    }
+}
+
+test "a patch starts with its sizes" {
+    provide { std.tasks.PoolTasks } {
+        let old = some_bytes(3000, 100, 3)
+        let patch = write_patch(old, old, steps_between(old, old))
+        assert patch[..8] == b"BSDIFF40"
+        assert std.bytes.load_u64_le(patch, 24) == 3000
+        // The parts, each with what was smaller for it
+        let at: u64 = 32
+        for size in [std.bytes.load_u64_le(patch, 8), std.bytes.load_u64_le(patch, 16)] {
+            assert patch[at..at + 3] == b"BZh" || patch[at..at + 3] == b"\x1f\x8b\x08"
+            at += size
+        }
+        assert patch[at..at + 3] == b"BZh" || patch[at..at + 3] == b"\x1f\x8b\x08"
+        assert patch.len() < 300
+    }
+}
+
+test "small files" {
+    provide { std.tasks.PoolTasks } {
+        for kinds in [1u64, 2, 256] {
+            for old_size in 0..12u64 {
+                for new_size in 0..12u64 {
+                    assert is_patched(some_bytes(old_size, kinds, 1), some_bytes(new_size, kinds, 1))
+                    assert is_patched(some_bytes(old_size, kinds, 1), some_bytes(new_size, kinds, 2))
+                }
+            }
+        }
+        // Around the size of a match
+        for size in 30..52u64 {
+            let old = some_bytes(size, 256, 1)
+            assert is_patched(old, old) && is_patched(old, old[1..]) && is_patched(old[1..], old)
+        }
+    }
+}
+
+test "repeats" {
+    provide { std.tasks.PoolTasks } {
+        let zeros: Vec<u8> = std.Vec.filled<u8>(200000, 0)
+        let changed = zeros.clone()
+        for i in 90000..90999u64 { changed[i] = 1 }
+        assert is_patched(zeros, changed) && is_patched(changed, zeros)
+        assert diff(zeros, changed).len() < 200 && diff(changed, zeros).len() < 200
+        let unit = some_bytes(100, 256, 1)
+        let periodic: Vec<u8> = []
+        for _ in 0..2000 { periodic.push_bytes(unit) }
+        assert is_patched(periodic, periodic[50..]) && diff(periodic, periodic[50..]).len() < 200
+    }
+}
+
+test "a copy with changes doesn't hide the exact one" {
+    provide { std.tasks.PoolTasks } {
+        for apart in [31u64, 33, 130] {
+            let old = some_bytes(100000, 256, 1)
+            let new = old.clone()
+            for k in 1..100000 / apart { new[k * apart] ^= 85 }
+            old.push_bytes(new)
+            let steps = steps_between(old, new)
+            assert steps.len() <= 2 && applied(old, new, steps) == new
+        }
+    }
+}

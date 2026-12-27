@@ -1,0 +1,404 @@
+namespace papercut
+
+/// What papercut last did to a source folder, saved in its `.git`, so a later run can skip what's done.
+@derive(std.Json)
+pub struct Progress {
+    /// [[Checkout.files_key]] of the `file` commit. Empty if applying didn't finish.
+    files: str = ""
+    /// The `file` commit.
+    file: str = ""
+    /// A hash of the feature patches on top of it.
+    features: str = ""
+    /// Every feature patch and its commit, in order.
+    series: Vec<AppliedFeature> = []
+    /// The last commit that's in the patches.
+    head: str = ""
+}
+
+/// The hash of a feature patch, and the commit it became.
+@derive(std.Json)
+pub struct AppliedFeature { patch: str, commit: str }
+
+@derive(Copy)
+pub enum FilesResult {
+    Rejected
+    /// The patches were applied in an earlier run, so the folder can have other changes in it.
+    Kept
+    /// The folder is exactly at the `file` commit.
+    Applied
+}
+
+/// A source folder people edit: its own Git repository, starting from one papercut made.
+pub struct Checkout { name: str, dir: str, patches: str, features: str, rejects: str
+    git_patches: bool
+    filter: bool = true
+    /// Use the person's own Git settings, such as merge tools. Always off in the store.
+    personal: bool = true
+}
+
+/// Git for patches and merges in this folder.
+pub fn Checkout.command(c: Checkout, args: Vec<str>) -> std.sys.Command {
+    if !c.personal { return git_command(c.dir, args) }
+    let all: Vec<str> = ["-C", c.dir.clone(), "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "core.safecrlf=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+    all.append_cloned(args)
+    command("git", all)
+}
+
+pub fn Checkout.file_commit(c: Checkout) -> str needs { std.sys.Process } fails { Problem } { git(c.dir, ["rev-parse", "file^{commit}"])?.trim() }
+
+pub fn Checkout.applied(c: Checkout) -> Progress needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${c.dir}/.git/papercut.json") catch { std.sys.IoError { .. } | Malformed { .. } => return Progress {} }
+    std.json.decode<Progress>(text) ?? Progress {}
+}
+
+pub fn Checkout.record(c: Checkout, state: Progress) needs { std.sys.Fs } fails { Problem } {
+    write_file("${c.dir}/.git/papercut.json", std.bytes.of_str(std.json.encode(state)))?
+}
+
+pub fn Checkout.head(c: Checkout) -> str needs { std.sys.Process } fails { Problem } { git(c.dir, ["rev-parse", "HEAD"])?.trim() }
+
+/// A `git am` or rebase that stopped halfway.
+pub fn Checkout.busy(c: Checkout) -> bool needs { std.sys.Fs } {
+    exists("${c.dir}/.git/rebase-apply") || exists("${c.dir}/.git/rebase-merge")
+}
+
+/// Resets the folder to its base. Everything else in it is lost.
+pub fn Checkout.start(c: Checkout, base: Base, old: Option<Before>) needs { Machine } fails { Problem } {
+    let fresh = !exists("${c.dir}/.git")
+    c.open()?
+    let copied = if fresh { c.copy_from(base.repo)? } else { Copied { objects: false, files: false } }
+    c.record(Progress {})?
+    if copied.objects { c.copy_refs(base)? } else {
+        let fetch: Vec<str> = ["fetch", "-q", "--no-tags", "--no-write-fetch-head", base.repo.clone(), "+${base.ref}:refs/remotes/upstream/main"]
+        if base.tags { fetch.push("+refs/tags/*:refs/tags/*") }
+        let _ = git(c.dir, fetch)?
+    }
+    if old is .Some(o) {
+        let _ = git(c.dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", o.repo.clone(), "+refs/tags/base:refs/old/base", "+refs/tags/file:refs/old/file", "+refs/heads/main:refs/old/main"])?
+    }
+    // The files that were copied are the ones on the base's `main`.
+    if copied.files && base.ref == "refs/heads/main" { let _ = git(c.dir, ["update-ref", "refs/heads/main", "refs/remotes/upstream/main"])? } else { c.reset_to("upstream/main")? }
+    tag(c.dir, "base")?
+}
+
+/// Whether a new folder has all Git objects from the store, and all files with a matching index.
+@derive(Copy)
+priv struct Copied { objects: bool, files: bool }
+
+/// Fills a new folder with copies of the files and Git objects its base has in the store. The
+/// filesystem shares their contents when it can, so another worktree takes little space, and
+/// nothing links back to the store, so cleaning that up can't break it.
+priv fn Checkout.copy_from(c: Checkout, repo: str) -> Copied needs { Machine } fails { Problem } {
+    let bare = !exists("$repo/.git")
+    let from = if bare { repo.clone() } else { "$repo/.git" }
+    let objects = [file.clone() for file in files_under("$from/objects")? if !leaf(file).starts_with("tmp_")]
+    try { copy_files("$from/objects", "${c.dir}/.git/objects", objects)? } catch { Problem { .. } => {
+        // The store's copy changed while it was read, so Git has to fetch everything instead.
+        remove("${c.dir}/.git/objects")?
+        make_dir("${c.dir}/.git/objects")?
+        return Copied { objects: false, files: false }
+    } }
+    // A shallow clone needs a fetch, because that also copies where the history ends.
+    let whole = !exists("$from/shallow")
+    if bare || !exists("$from/index") { return Copied { objects: whole, files: false } }
+    copy_files(repo, c.dir, files_under(repo)?)?
+    copy_file("$from/index", "${c.dir}/.git/index")?
+    // Fails if a file isn't the one in the index.
+    let same = (try git(c.dir, ["update-index", "-q", "--refresh"])) is .Ok(_)
+    Copied { objects: whole, files: same }
+}
+
+/// Sets the refs a fetch would set. A fetch would also go through the whole history, though all objects are there.
+priv fn Checkout.copy_refs(c: Checkout, base: Base) needs { Machine } fails { Problem } {
+    let refs = "update refs/remotes/upstream/main ${git(base.repo, ["rev-parse", "${base.ref}^{commit}"])?.trim()}\n"
+    if base.tags { refs.push(git(base.repo, ["for-each-ref", "--format=update %(refname) %(objectname)", "refs/tags"])?) }
+    let _ = run_with_input(git_command(c.dir, ["update-ref", "--stdin"]), std.bytes.of_str(refs), "set the refs in ${c.dir}")?
+}
+
+/// Runs Git's own cleanup, if Git thinks it's needed.
+pub fn Checkout.tidy(c: Checkout) needs { std.sys.Process } {
+    if c.personal { let _ = start_and_wait(command("git", ["-C", c.dir.clone(), "maintenance", "run", "--auto", "--quiet"])) catch { Problem { .. } => return } }
+}
+
+/// Makes the repository if there is none, and aborts an unfinished `git am` or rebase.
+pub fn Checkout.open(c: Checkout) needs { Machine } fails { Problem } {
+    if !exists("${c.dir}/.git") {
+        remove(c.dir)?
+        make_dir(c.dir)?
+        init(c.dir, "main")?
+        install_hook(c.dir)?
+    }
+    // For commits people make here themselves, such as with `git am --continue`.
+    let _ = git(c.dir, ["config", "commit.gpgSign", "false"])?
+    let _ = git(c.dir, ["config", "tag.gpgSign", "false"])?
+    // Otherwise someone's own folder for hooks would turn off papercut's.
+    let _ = git(c.dir, ["config", "core.hooksPath", ".git/hooks"])?
+    if exists("${c.dir}/.git/rebase-apply") { let _ = git(c.dir, ["am", "--abort"])? }
+    if exists("${c.dir}/.git/rebase-merge") { let _ = git(c.dir, ["rebase", "--abort"])? }
+}
+
+/// Changes when the base or the file patches do.
+pub fn Checkout.files_key(c: Checkout, base: Base, old: Option<Before>) -> str needs { Machine } fails { Problem } {
+    let base_key = if old is .Some(o) { sha256_hex(std.bytes.of_str("${base.key} ${o.key}")) } else { base.key.clone() }
+    "$base_key ${folder_hash(c.patches)?}"
+}
+
+/// Whether the `file` commit is already right.
+pub fn Checkout.has_files(c: Checkout, key: str) -> bool needs { Machine } fails { Problem } {
+    if !exists("${c.dir}/.git") { return false }
+    let state = c.applied()
+    state.files == key && has_ref(c.dir, "refs/tags/file") && c.file_commit()? == state.file
+}
+
+/// Whether nothing changed since papercut's last command.
+pub fn Checkout.clean(c: Checkout) -> bool needs { Machine } fails { Problem } {
+    let state = c.applied()
+    state.head != "" && !c.busy() && git(c.dir, ["status", "--porcelain"])? == "" && c.head()? == state.head
+}
+
+/// Resets the folder to the base and applies the file patches. Everything that isn't in the patches is
+/// lost. With `then_features`, the feature patches come next, so a folder with the right `file` commit
+/// stays as it is. `old` is set during a Minecraft update.
+pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, options: diffpatch.Options, then_features: bool) -> FilesResult needs { Machine } fails { Problem } {
+    let key = c.files_key(base, old)?
+    let fuzzy = options.mode is .Fuzzy
+    if !fuzzy && c.has_files(key)? {
+        if then_features { return .Kept }
+        let file = c.file_commit()?
+        if c.clean()? && c.head()? == file {
+            say("${c.name}: file patches already up to date")
+            return .Kept
+        }
+        c.open()?
+        c.reset_to("file")?
+        c.record(Progress { files: key, file: file.clone(), head: file })?
+        say("${c.name}: reset to the file patches")
+        return .Applied
+    }
+
+    c.start(base, old)?
+    if c.git_patches {
+        c.apply_git_patches()?
+        commit_files(c)?
+    } else {
+        // During an update, the rejects hold whole patches that still have to be updated.
+        let rejects = if old is .Some(_) { "" } else { c.rejects.clone() }
+        let done = apply_patches(c.patches, c.dir, rejects, options)?
+        commit_files(c)?
+        say(if done.hunks() > 0 { "${c.name}: applied ${done.summary()}" } else { "${c.name}: no file patches" })
+        if done.rejected > 0 {
+            let where = if rejects == "" { "" } else { ". They're in $rejects" }
+            say("${c.name}: ${done.rejected} hunks didn't fit$where")
+            return .Rejected
+        }
+    }
+    // Fuzzy matching is for updating the file patches, so the next normal apply starts over.
+    if !fuzzy {
+        let file = c.file_commit()?
+        c.record(Progress { files: key, file: file.clone(), head: file })?
+    }
+    if !then_features { c.tidy() }
+    .Applied
+}
+
+/// Applies the feature patches on top of the `file` commit, and returns whether they all fit. `ready`
+/// means the folder is already at that commit.
+pub fn Checkout.apply_features(c: Checkout, base: Base, old: Option<Before>, ready: bool) -> bool needs { Machine } fails { Problem } {
+    let state = c.applied()
+    let key = feature_hash(c.features)?
+    if state.features == key && c.has_files(c.files_key(base, old)?)? && c.clean()? {
+        say("${c.name}: already up to date")
+        return true
+    }
+    let files = feature_patches(c.features)?
+    let hashes = map_each(files, 32) { file => try hash_file(file) }?
+    let kept = c.still_applied(state, hashes)?
+    if !ready {
+        c.open()?
+        c.reset_to(if kept > 0 { state.series[kept - 1].commit } else { "file" })?
+    }
+    state.features = ""
+    state.series = state.series.slice(0, kept)
+    state.head = c.head()?
+    c.record(state)?
+
+    let total = files.len()
+    if total > kept {
+        if old is .Some(o) { files = c.refresh_features(o, files)? }
+        files = files.slice(kept, total)
+        let args = c.committer()
+        args.append_move(["am", "-q", "--3way", "--ignore-whitespace"])
+        for file in files { args.push(absolute(file)?) }
+        try { let _ = run(c.command(args), "apply the feature patches")? } catch { Problem { message } => {
+            // If `git am` failed before it got to a patch, there's nothing to resolve.
+            if !exists("${c.dir}/.git/rebase-apply") { fail problem(message) }
+            say(message)
+            say("\nResolve it in ${c.dir}, `git add` the files, run `git am --continue`, then `./papercutw rebuild`")
+            return false
+        } }
+    }
+    let which = if kept > 0 { ", and kept $kept that didn't change" } else { "" }
+    say("${c.name}: applied ${total - kept} feature ${if total - kept == 1 { "patch" } else { "patches" }}$which")
+    state.features = key
+    state.series = c.series(hashes)?
+    state.head = c.head()?
+    c.record(state)?
+    c.tidy()
+    true
+}
+
+/// How many feature patches at the start of the list are unchanged and still in the repository.
+priv fn Checkout.still_applied(c: Checkout, state: Progress, hashes: [str]) -> u64 needs { std.sys.Process } fails { Problem } {
+    let kept: u64 = 0
+    while kept < std.num.min(state.series.len(), hashes.len()) && state.series[kept].patch == hashes[kept] { kept += 1 }
+    if kept == 0 || c.file_commit()? != state.file { return 0 }
+    let check = git_command(c.dir, ["merge-base", "--is-ancestor", state.file.clone(), state.series[kept - 1].commit.clone()])
+    if start_and_wait(check)?.status is .Code(0) { kept } else { 0 }
+}
+
+/// Pairs the commits after `file` with their patches. Empty if the numbers differ, for example after a merge.
+priv fn Checkout.series(c: Checkout, hashes: [str]) -> Vec<AppliedFeature> needs { std.sys.Process } fails { Problem } {
+    let commits = git(c.dir, ["rev-list", "--reverse", "file..HEAD"])?.trim().lines()
+    if commits.len() != hashes.len() { return [] }
+    [AppliedFeature { patch: hashes[i].clone(), commit: commits[i].clone() } for i in 0..commits.len()]
+}
+
+/// Options that make papercut the committer, if Git has no name and email. The patches don't contain the committer.
+priv fn Checkout.committer(c: Checkout) -> Vec<str> needs { std.sys.Process } {
+    let _ = run(c.command(["var", "GIT_COMMITTER_IDENT"]), "find the committer") catch { Problem { .. } => return ["-c", "user.name=papercut", "-c", "user.email=papercut@localhost"] }
+    []
+}
+
+pub fn Checkout.apply_git_patches(c: Checkout) needs { Machine } fails { Problem } {
+    let paths = ["${c.patches}/$file" for file in files_under(c.patches)? if file.ends_with(".patch")]
+    let i: u64 = 0
+    while i < paths.len() {
+        let end = std.num.min(i + 100, paths.len())
+        let args: Vec<str> = ["apply", "--3way"]
+        for path in paths[i..end] { args.push(absolute(path)?) }
+        let _ = run(c.command(args), "apply the file patches")?
+        i = end
+    }
+    if paths.len() > 0 { say("${c.name}: applied ${paths.len()} file patches") }
+}
+
+/// Switches to `main` at `ref`. Git only writes the files that differ.
+pub fn Checkout.reset_to(c: Checkout, ref: str) needs { std.sys.Process } fails { Problem } {
+    let _ = git(c.dir, ["checkout", "-q", "-f", "--no-track", "-B", "main", ref.clone()])?
+    let _ = git(c.dir, ["clean", "-qfdx"])?
+}
+
+priv fn commit_files(c: Checkout) needs { std.sys.Process } fails { Problem } {
+    commit_all(c.dir, "file", ["--author=File <noreply+automated@papermc.io>", "--date=1997-04-20T13:37:42Z", "-m", "${c.name} File Patches"])?
+}
+
+/// Rewrites the file patches from the `file` commit.
+pub fn Checkout.rebuild_files(c: Checkout) needs { Machine } fails { Problem } {
+    c.check_ready()?
+    let count = if c.git_patches { rebuild_git_patches(c)? } else { rebuild_from_git(c.dir, c.patches)? }
+    stage(c.patches)?
+    let state = c.applied()
+    if state.files != "" {
+        state.files = "${state.files.split(" ")[0]} ${folder_hash(c.patches)?}"
+        let file = c.file_commit()?
+        if file != state.file { state.series = [] }
+        state.file = file
+    }
+    // With no commits after `file`, all of the folder's commits are in the patches now.
+    if c.features == "" || c.head()? == c.file_commit()? { state.head = c.head()? }
+    c.record(state)?
+    if count > 0 { say("${c.name}: rebuilt $count file patches") }
+}
+
+/// Stages a rebuilt patch folder in the project's own repository.
+priv fn stage(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    make_dir(dir)?
+    change_index(command("git", ["-C", dir.clone(), "add", "-A", "."]), "stage the patches in $dir")?
+}
+
+/// Rewrites the feature patches from the commits after `file`, so the folder holds exactly those.
+/// In the middle of a `git am`, it saves the ones applied so far and keeps the ones still to come.
+pub fn Checkout.rebuild_features(c: Checkout) needs { Machine } fails { Problem } {
+    c.check_ready()?
+    let halfway = "${c.dir}/.git/rebase-apply/next"
+    if exists(halfway) {
+        say("${c.name}: in the middle of a git am, so only the patches applied so far are rebuilt")
+        let at = read_text(halfway)?.trim()
+        let next = std.num.parse_u64(at) catch { _ => fail problem("can't read how far git am got in ${c.dir}") }
+        // Git counts from the first patch it was given. The patches that were kept come before that.
+        next += c.applied().series.len()
+        // Removes the patches up to the one Git stopped at. The first can stay, because it gets overwritten.
+        let saved = feature_patches(c.features)?
+        for i in 1..std.num.min(next, saved.len()) { remove(saved[i])? }
+    } else {
+        remove(c.features)?
+    }
+    make_dir(c.features)?
+    let _ = run(plain_git(c.dir, ["format-patch", "-q", "--diff-algorithm=myers", "--zero-commit", "--full-index", "--no-signature", "--no-stat", "-N", "-o", absolute(c.features)?, "file"]), "make the feature patches")?
+    stage(c.features)?
+    let made = feature_patches(c.features)?
+    if c.filter { drop_index_changes(c.features)? }
+
+    if !exists(halfway) {
+        let state = c.applied()
+        state.features = feature_hash(c.features)?
+        state.series = c.series(map_each(made, 32) { file => try hash_file(file) }?)?
+        state.head = c.head()?
+        c.record(state)?
+    }
+    if made.len() > 0 { say("${c.name}: rebuilt ${made.len()} feature patches") }
+}
+
+/// Restores the committed version of patches where only blob hashes changed, so they don't show up in
+/// diffs. A change to any earlier patch changes those hashes.
+priv fn drop_index_changes(dir: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Problem } {
+    let diff = plain_git(dir, ["diff", "--diff-algorithm=myers", "--staged", "--no-renames", "--no-color", "--no-ext-diff", "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--", "."])
+    let same = [file.clone() for (file, part) in diff_parts(run(diff, "compare the patches")?) if !part.lines().any(is_real_change)]
+    if same.len() == 0 { return }
+    let args: Vec<str> = ["-C", dir.clone(), "restore", "--source=HEAD", "--staged", "--worktree", "--"]
+    args.append_move(same)
+    change_index(command("git", args), "restore patches that didn't change")?
+}
+
+/// Whether a line of a patch's own diff changes more than blob hashes.
+priv fn is_real_change(line: str) -> bool {
+    let start = if line.starts_with("+") { "+" } else if line.starts_with("-") { "-" } else { return false }
+    !line.starts_with("$start$start$start") && !line.starts_with("${start}index")
+}
+
+/// Fails if papercut hasn't made this source folder yet. `maker` is the command that does.
+priv fn check_sources(dir: str, maker: str) needs { std.sys.Fs } fails { Problem } {
+    if !exists("$dir/.git") { fail problem("there are no sources in $dir yet. Run `./papercutw $maker` first") }
+}
+
+pub fn Checkout.check_ready(c: Checkout) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    check_sources(c.dir, "apply")?
+    // Until then, only some of the commits are there. The second one is what older kinds of rebase leave.
+    if exists("${c.dir}/.git/rebase-merge") || exists("${c.dir}/.git/rebase-apply/rebasing") { fail problem("there's an unfinished rebase in ${c.dir}. Finish it with `git rebase --continue`, or drop it with `git rebase --abort`") }
+    if git(c.dir, ["status", "--porcelain"])? != "" { say("${c.name}: uncommitted changes in ${c.dir} aren't included") }
+}
+
+/// Moves uncommitted changes into the `file` commit, below the feature patches.
+pub fn Checkout.fixup(c: Checkout) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
+    check_sources(c.dir, "apply")?
+    if git(c.dir, ["status", "--porcelain"])? == "" { fail problem("there are no changes to fix up in ${c.dir}") }
+    let _ = run(c.command(["add", "."]), "add the changes")?
+    let _ = run(c.command(["commit", "-q", "--fixup", "file"]), "commit the changes")?
+    let rebase = c.command(["rebase", "-q", "-i", "--autosquash", "base"])
+    rebase.env = .Some(with_variables([("GIT_SEQUENCE_EDITOR", ":")]))
+    let _ = run(rebase, "rebase the changes")?
+    say("${c.name}: moved the changes into the file patches. Run `./papercutw rebuild` to save them")
+}
+
+/// Installs a hook that moves the `file` tag along when a rebase rewrites its commit.
+priv fn install_hook(dir: str) needs { std.sys.Fs } fails { Problem } {
+    let path = "$dir/.git/hooks/post-rewrite"
+    replace_file(path, std.bytes.of_str("#!/bin/sh
+# Made by papercut. Git lists every rewritten commit as `old new`.
+file=$$(git rev-parse -q --verify 'file^{commit}') || exit 0
+while read -r old new rest; do
+    [ \"$$old\" = \"$$file\" ] && git tag -f --no-sign file \"$$new\" > /dev/null
+done
+exit 0
+"), 0o777)?
+}
