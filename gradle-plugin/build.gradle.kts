@@ -1,6 +1,7 @@
 plugins {
     `java-gradle-plugin`
     `maven-publish`
+    signing
 }
 
 group = "io.papermc"
@@ -42,5 +43,13 @@ publishing {
             name = "paper"
             if (url.scheme != "file") credentials(PasswordCredentials::class)
         }
+    }
+}
+
+// Only the workflow has the key, and only for releases. With an empty key or a wrong password, publishing fails.
+if (providers.gradleProperty("signingKey").isPresent) {
+    signing {
+        useInMemoryPgpKeys(providers.gradleProperty("signingKey").get(), providers.gradleProperty("signingPassword").orNull)
+        sign(publishing.publications)
     }
 }
