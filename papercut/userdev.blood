@@ -1,11 +1,14 @@
 namespace papercut
 
-/// The files the Gradle plugin passes in. Gradle resolves them, so its repositories, mirrors, offline mode
-/// and dependency verification apply. mache and its tools are only for sources.
+/// The files the Gradle plugin passes in, so papercut downloads nothing. Gradle resolves all but Minecraft,
+/// so its repositories, mirrors, offline mode and dependency verification apply. mache and its tools are
+/// only for sources.
 @derive(cli.Command)
 pub struct DevFiles {
     @cli.Command(value_name: "ZIP", help: "The dev bundle")
     pub bundle: str
+    @cli.Command(value_name: "JAR", help: "Mojang's server jar, for the bundle's Minecraft version")
+    pub minecraft: str
     @cli.Command(value_name: "HOME", help: "The JDK to run the tools with")
     pub java: str
     @cli.Command(value_name: "ZIP", require: "codebook constants decompiler", help: "Also make the sources, with this mache")
@@ -27,19 +30,11 @@ priv fn dev_server(store: Store, move files: DevFiles) -> str needs { Machine } 
     let bundle = bundle_info(unpacked.dir)?
     let .Some(java) = java_at(files.java) else { fail problem("${files.java} isn't a JDK") }
 
-    // A plugin has no papercut.lock, so the Minecraft version is pinned in the store.
-    let lock = store.lock("bundle-$hash")?
-    defer std.sys.Fs.close_quiet(move lock)
-    let pins = Pins.open("${store.root}/bundles/$hash.lock")?
-    pins.version(VERSION_MANIFEST, bundle.minecraft)?
-    let _ = pins.write()?
-    mark_used(pins.path)
-
+    let minecraft = std.enc.hex_str(std.crypto.sha1(read_bytes(files.minecraft)?))
     let paperclip = "${unpacked.dir}/$BUNDLE_PAPERCLIP"
-    let classes = store.step("paperclip", ["1", hash_file(paperclip)?, pins.new.minecraft.sha1.clone()]) { dir =>
-        let mojang = store.fetch([version_info(store, pins.new.minecraft)?.downloads.server.remote()])?
+    let classes = store.step("paperclip", ["1", hash_file(paperclip)?, minecraft.clone()]) { dir =>
         say("Applying the Paperclip patch")
-        run_paperclip(java, paperclip, mojang[0], bundle.minecraft, dir)?
+        run_paperclip(java, paperclip, files.minecraft, bundle.minecraft, dir)?
     }?
     let (.Some(mache_zip), .Some(codebook), .Some(constants), .Some(decompiler)) = (files.mache, files.codebook, files.constants, files.decompiler) else {
         return "${classes.dir}/server.jar"
@@ -53,7 +48,7 @@ priv fn dev_server(store: Store, move files: DevFiles) -> str needs { Machine } 
         decompiler: local_file(decompiler)?, decompiler_args: mache.decompiler_args.clone(),
         compile_libraries: [], patches: mache.patches.clone(), key: folder_hash(mache.patches)?,
     }
-    let game = vanilla(store, pins.new.minecraft, recipe.side)?
+    let game = vanilla_server(store, files.minecraft, minecraft)?
     let vanilla_sources = mache_sources(store, recipe, game, java)?
     let done = store.step("dev-server", ["1", unpacked.key.clone(), classes.key.clone(), vanilla_sources.key.clone()]) { dir =>
         say("Applying the dev bundle's patches")

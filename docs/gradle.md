@@ -37,7 +37,7 @@ After changing the toolchain, run Gradle or sync the IDE once, or papercut keeps
 
 For plugins, the userdev Gradle plugin runs papercut to turn a dev bundle into the server jar and its sources. With `paperweight.experimental.genSources=false`, the default in CI, it skips the sources and only runs the bundle's Paperclip, which is much less work.
 
-Gradle resolves the bundle, mache and the tools, so its repositories, mirrors and offline mode apply. papercut only downloads Minecraft. With `paperweight.sharedCaches=false`, the store is inside the project. Bundles in older formats still work, without papercut.
+Gradle resolves the bundle, mache and the tools, so its repositories, mirrors and offline mode apply. It also downloads Minecraft, so papercut itself downloads nothing here. With `paperweight.sharedCaches=false`, the store is inside the project. Bundles in older formats still work, without papercut.
 
 ## Dev bundles
 

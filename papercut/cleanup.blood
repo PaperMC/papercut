@@ -11,7 +11,7 @@ priv const STORE_LIMIT: u64 = 10 * 1024 * 1024 * 1024
 /// Entries used this recently stay, because another papercut could still be reading them.
 priv const IN_USE_SECONDS: i64 = DAY_SECONDS
 
-priv const KEPT_FOLDERS: [str; 5] = ["steps", "downloads", "git", "bundles", "snapshots"]
+priv const KEPT_FOLDERS: [str; 4] = ["steps", "downloads", "git", "snapshots"]
 
 /// Marks an entry as used, by setting its modification time to now.
 priv fn mark_used(path: str) needs { std.sys.Fs, std.sys.Clock } {

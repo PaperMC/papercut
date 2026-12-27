@@ -93,7 +93,9 @@ Minecraft comes from Mojang, and everything else from `downloads.repositories`, 
 
 - **Releases** are locked in `papercut.lock`, and have to match its hashes, also in `mavenLocal`.
 - **Snapshots** work like in Gradle: a remote one is checked for a newer build after 24 hours, or right away with `--refresh-dependencies`.
-- **Gradle's proxy and login settings** don't apply, and neither does `maven.repo.local`. HTTP proxies don't work yet, because Blood [doesn't have them](https://github.com/anomalyco/blood/issues/495).
+- **Gradle's proxy and login settings** don't apply, and neither does `maven.repo.local`.
+
+papercut downloads with your system's `curl`, not with Blood's own TLS, until that has been audited. For a proxy, set `https_proxy`. Your `.curlrc` doesn't apply.
 
 ## Files
 

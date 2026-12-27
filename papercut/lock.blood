@@ -51,13 +51,9 @@ pub fn Pins.follow(mut pins: Pins, path: str) needs { std.sys.Fs } fails { Probl
 
 /// Writes the lock if this run needed something different.
 pub fn Pins.save(pins: Pins) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
-    if pins.write()? { say("Updated ${leaf(pins.path)}") }
-}
-
-pub fn Pins.write(pins: Pins) -> bool needs { std.sys.Fs } fails { Problem } {
-    if pins.old is .Some(old) && old == pins.new { return false }
+    if pins.old is .Some(old) && old == pins.new { return }
     write_file(pins.path, std.bytes.of_str(pretty_json(pins.new)))?
-    true
+    say("Updated ${leaf(pins.path)}")
 }
 
 pub fn Pins.version(mut pins: Pins, manifest_url: str, id: str) needs { http.Client } fails { Problem } {

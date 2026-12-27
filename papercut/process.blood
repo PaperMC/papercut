@@ -40,14 +40,24 @@ priv fn path_separator() -> str { if std.os.windows() { ";" } else { ":" } }
 
 /// Like [[run_bytes]], for a program that reads its input.
 priv fn run_with_input(command: std.sys.Command, input: [u8], what: str) -> Vec<u8> needs { std.sys.Process } fails { Problem } {
+    let out = start_with_input(command, input)?
+    if out.status is .Code(0) { return out.stdout }
+    fail failed_run(what, out.stderr)
+}
+
+/// What a program printed, and how it ended.
+priv struct Finished { status: std.sys.Exit, stdout: Vec<u8>, stderr: str }
+
+/// Runs a program that reads its input and can end with any status.
+priv fn start_with_input(command: std.sys.Command, input: [u8]) -> Finished needs { std.sys.Process } fails { Problem } {
     let child = std.sys.spawn_stdin(command) catch { e => fail problem("can't start ${command.program}: ${reason(e)}") }
     let printed = std.bytes.Bytes.new()
     let errors = std.bytes.Bytes.new()
     let talked = try talk(mut child, input, mut printed, mut errors)
-    let status = std.sys.PipeChild.close_exit(move child) catch { e => fail problem("can't $what: ${reason(e)}") }
-    if !(status is .Code(0)) { fail failed_run(what, std.text.from_utf8_lossy(errors)) }
-    if talked is .Err(e) { fail problem("can't $what: ${reason(e)}") }
-    std.bytes.Bytes.into_vec(move printed)
+    let status = std.sys.PipeChild.close_exit(move child) catch { e => fail problem("can't run ${command.program}: ${reason(e)}") }
+    // A program that fails early doesn't read the rest of its input, and then its own message says more.
+    if status is .Code(0) && talked is .Err(e) { fail problem("can't talk to ${command.program}: ${reason(e)}") }
+    Finished { status, stdout: std.bytes.Bytes.into_vec(move printed), stderr: std.text.from_utf8_lossy(errors) }
 }
 
 priv fn talk(mut child: std.sys.PipeChild, input: [u8], mut printed: std.bytes.Bytes, mut errors: std.bytes.Bytes) needs { std.sys.Process } fails { std.sys.IoError } {

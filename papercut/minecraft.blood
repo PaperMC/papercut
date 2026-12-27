@@ -53,10 +53,13 @@ priv fn vanilla(store: Store, version: LockedVersion, side: str) -> Vanilla need
         return Vanilla { jar: paths[0].clone(), libraries: paths.slice(1, paths.len()), key: version.sha1.clone() }
     }
 
-    // The server jar has the real jar and its libraries packed inside.
-    let outer = store.fetch([info.downloads.server.remote()])?
-    let step = store.step("server", ["1", info.downloads.server.sha1.clone()]) { dir =>
-        let jar = open_jar(outer[0])?
+    vanilla_server(store, store.fetch([info.downloads.server.remote()])?[0], info.downloads.server.sha1)?
+}
+
+/// Unpacks Mojang's server jar, which has the real jar and its libraries inside.
+priv fn vanilla_server(store: Store, outer: str, sha1: str) -> Vanilla needs { Machine } fails { Problem } {
+    let step = store.step("server", ["1", sha1.clone()]) { dir =>
+        let jar = open_jar(outer)?
         let versions = bundled(jar, VERSIONS)?
         if versions.len() != 1 { fail problem("the server jar should hold one version, not ${versions.len()}") }
         unpack(jar, dir) { path => path.starts_with("META-INF/libraries/") || path == "META-INF/versions/${versions[0]}" }?

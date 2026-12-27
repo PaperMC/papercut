@@ -1,0 +1,142 @@
+namespace papercut
+
+/// Sends requests with the system's `curl`, because Blood's own TLS hasn't been audited yet. `papercutw`
+/// needs `curl` too. It replaces `http.Client.Reactor`, and other layers do the redirects and retries.
+pub layer Curl: http.Client needs { std.sys.Process, std.tasks.Tasks } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Shared<std.sync.Mutex<Bodies>> = std.sync.Shared.new_mutex<Bodies>(Bodies {})
+
+    fn execute_all(requests: [http.ClientRequest], at_once: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let width = if at_once == 0 { http.CLIENT_DEFAULT_BATCH_MAX_IN_FLIGHT } else { at_once }
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        let at: u64 = 0
+        while at < requests.len() {
+            let end = std.num.min(at + width, requests.len())
+            out.append_move(std.tasks.par_map_dynamic(requests[at..end], 1) { request => try curl(request) })
+            at = end
+        }
+        out
+    }
+
+    /// curl has already ended here, so the body is kept until it's read.
+    fn open(request: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let http.ClientResponse { status, headers, body, .. } = curl(request)?
+        let slot = std.sync.Shared.with_mutex(bodies, { mut kept => kept.keep(body.clone()) })
+        http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, 0))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.parts(cap, handle) else { fail not_ours() }
+        let chunk = std.sync.Shared.with_mutex(bodies, { mut kept => kept.read(slot, max) })
+        chunk ?? fail not_ours()
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((slot, _)) = http.BodyHandle.unpack(cap, move handle) else { fail not_ours() }
+        std.sync.Shared.with_mutex(bodies, { mut kept => { let _ = kept.open.remove(slot) } })
+    }
+}
+
+/// The bodies of answers that are still being read.
+pub struct Bodies { open: Map<u32, Body> = Map.new(), next: u32 = 0 }
+
+pub struct Body { data: Vec<u8>, at: u64 = 0 }
+
+pub fn Bodies.keep(mut bodies: Bodies, move data: Vec<u8>) -> u32 {
+    let slot = bodies.next
+    bodies.next += 1
+    bodies.open.insert(slot, Body { data })
+    slot
+}
+
+/// The next part of a body, or nothing if it isn't open.
+pub fn Bodies.read(mut bodies: Bodies, slot: u32, max: u64) -> Option<http.ClientBodyChunk> {
+    let body = bodies.open.remove(slot)?
+    let end = body.at + std.num.min(max, body.data.len() - body.at)
+    let data = body.data.slice(body.at, end)
+    let done = end == body.data.len()
+    body.at = end
+    bodies.open.insert(slot, body)
+    .Some(http.ClientBodyChunk { data, done })
+}
+
+priv fn not_ours() -> http.ClientError { http.invalid_body_handle_error(.Get, "", "this answer isn't open") }
+
+/// What curl exits with when it doesn't trust the server's certificate.
+priv const BAD_CERTIFICATE: u8 = 60
+
+priv fn curl(request: http.ClientRequest) -> http.ClientResponse needs { std.sys.Process } fails { http.ClientError } {
+    let options = std.bytes.of_str(curl_options(request)?)
+    // Other programs can see the command line, and there are tokens in the options, so they go in through
+    // stdin. -q leaves out the person's own curl settings, which could change what it prints.
+    let program = command(if std.os.windows() { "curl.exe" } else { "curl" }, ["-q", "--config", "-"])
+    let done = start_with_input(program, options) catch { Problem { message } => fail curl_error(request, message) }
+    if done.status is .Code(code) && code == BAD_CERTIFICATE {
+        fail .Request { method: request.method, url: request.url.clone(), kind: .Tls { kind: .BadCert, detail: done.stderr.trim() } }
+    }
+    if !(done.status is .Code(0)) { fail curl_error(request, done.stderr.trim()) }
+    curl_answer(request, done.stdout) ?? fail curl_error(request, "curl printed something papercut doesn't understand")
+}
+
+priv fn curl_error(request: http.ClientRequest, detail: str) -> http.ClientError {
+    .Request { method: request.method, url: request.url.clone(), kind: .Transport { detail: detail.clone() } }
+}
+
+/// Reads what curl printed: the status line, the headers, an empty line and the body.
+priv fn curl_answer(request: http.ClientRequest, printed: [u8]) -> Option<http.ClientResponse> {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find(printed, at, printed.len(), std.bytes.of_str("\r\n\r\n"))
+        if end == printed.len() { return .None }
+        let lines = std.text.from_utf8_lossy(printed[at..end]).split("\r\n")
+        at = end + 4
+        // Like "HTTP/2 200" or "HTTP/1.1 404 Not Found".
+        let status = (try std.num.parse_u64(lines[0].split(" ").get_cloned(1)?)).ok()?.to_u16()
+        // Answers like "100 Continue" come before the real one.
+        if status < 200 { continue }
+        let headers = http.ClientHeaders.new()
+        for line in lines[1..] {
+            let colon = (try line.find(":")).ok()?
+            let value = line[colon + 1..].trim()
+            (try headers.append(line[..colon].clone(), value)).ok()?
+        }
+        return .Some(http.ClientResponse { status, headers, body: printed[at..].to_vec(), method: request.method, url: request.url.clone() })
+    }
+}
+
+/// The request as a config file for curl.
+priv fn curl_options(request: http.ClientRequest) -> str fails { http.ClientError } {
+    let out = "silent\nshow-error\ngloboff\ninclude\nsuppress-connect-headers\n"
+    out.push(curl_option("proto", "=https"))
+    out.push(curl_option("url", request.url))
+    out.push(curl_option("connect-timeout", seconds(request.timeout.connect_ms)))
+    out.push(curl_option("max-time", seconds(request.timeout.total_ms)))
+    out.push(curl_option("max-filesize", "${request.max_response_bytes}"))
+    for header in request.headers.entries() {
+        let value = std.text.from_utf8_lossy(header.value)
+        out.push(curl_option("header", if value == "" { "${header.name};" } else { "${header.name}: $value" }))
+    }
+    if !request.headers.contains("Content-Type") && request.body.default_content_type() is .Some(kind) { out.push(curl_option("header", "Content-Type: $kind")) }
+    if request.method is .Head { out.push("head\n") } else { out.push(curl_option("request", http.method_name(request.method))) }
+    if !request.body.is_empty() || request.method is .Post { out.push(curl_option("data-raw", curl_body(request)?)) }
+    out
+}
+
+/// A config file is text, so a body has to be too.
+priv fn curl_body(request: http.ClientRequest) -> str fails { http.ClientError } {
+    let text = match request.body {
+        .Empty => "",
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_slice(data) catch { _ => fail curl_error(request, "papercut can only send text") },
+    }
+    if text.contains("\0") { fail curl_error(request, "papercut can only send text") }
+    text
+}
+
+priv fn curl_option(name: str, value: str) -> str {
+    let quoted = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "$name = \"$quoted\"\n"
+}
+
+priv fn seconds(ms: u64) -> str { "${(ms + 999) / 1000}" }

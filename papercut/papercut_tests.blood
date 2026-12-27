@@ -176,11 +176,11 @@ test "command options" {
 }
 
 test "userdev options" {
-    let .Userdev(files) = parsed(["userdev", "--bundle", "b", "--java", "j"])? else { assert false; return }
+    let .Userdev(files) = parsed(["userdev", "--bundle", "b", "--minecraft", "s", "--java", "j"])? else { assert false; return }
     assert files.bundle == "b" && files.java == "j" && files.mache is .None
-    assert parsed(["userdev", "--bundle", "b", "--java", "j", "--mache", "m", "--codebook", "c", "--constants", "u", "--decompiler", "d"])? is .Userdev(_)
-    assert (try parsed(["userdev", "--bundle", "b", "--java", "j", "--mache", "m"])) is .Err(_)
-    assert (try parsed(["userdev", "--bundle", "b"])) is .Err(_)
+    assert parsed(["userdev", "--bundle", "b", "--minecraft", "s", "--java", "j", "--mache", "m", "--codebook", "c", "--constants", "u", "--decompiler", "d"])? is .Userdev(_)
+    assert (try parsed(["userdev", "--bundle", "b", "--minecraft", "s", "--java", "j", "--mache", "m"])) is .Err(_)
+    assert (try parsed(["userdev", "--bundle", "b", "--java", "j"])) is .Err(_)
 }
 
 test "Gradle's commands" {
@@ -668,4 +668,39 @@ test "an old commit of mache has another folder" {
         assert folder_before("root", "", "c")? == "root"
         assert (try folder_before("two", "versions/3/", "c")) is .Err(_)
     }
+}
+
+test "curl gets the request as a config" {
+    let request = http.ClientRequest.post("https://a.example/x?y=[1]").with_text_body("say \"hi\"\nurl = \"b\"").with_bearer("secret") catch { _ => { assert false; return } }
+    let options = curl_options(request) catch { _ => { assert false; return } }
+    let lines = options.lines()
+    assert lines.contains("globoff")
+    assert lines.contains("url = \"https://a.example/x?y=[1]\"")
+    assert lines.contains("header = \"Authorization: Bearer secret\"")
+    assert lines.contains("data-raw = \"say \\\"hi\\\"\\nurl = \\\"b\\\"\"")
+    assert [line.clone() for line in lines if line.starts_with("url")].len() == 1
+}
+
+test "what curl prints becomes an answer" {
+    let request = http.ClientRequest.get("https://a.example/x")
+    let printed = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 302 \r\nLocation: https://b.example/y\r\nset-cookie: a:b\r\n\r\nbody\r\n\r\nmore"
+    let .Some(answer) = curl_answer(request, std.bytes.of_str(printed)) else { assert false; return }
+    assert answer.status == 302
+    assert answer.headers.get("location") == .Some("https://b.example/y")
+    assert answer.headers.get("set-cookie") == .Some("a:b")
+    assert body_text(answer) == "body\r\n\r\nmore"
+    assert curl_answer(request, std.bytes.of_str("HTTP/2 200 \r\n\r\n")) is .Some(_)
+    for broken in ["", "HTTP/2 200", "HTTP/2\r\n\r\n", "HTTP/2 200 \r\nnothing\r\n\r\n"] { assert curl_answer(request, std.bytes.of_str(broken)) is .None }
+}
+
+test "an answer is read in parts, and then it's gone" {
+    let bodies = Bodies {}
+    let first = bodies.keep(std.bytes.of_str("abcde"))
+    let second = bodies.keep([])
+    let .Some(start) = bodies.read(first, 3) else { assert false; return }
+    assert start == http.ClientBodyChunk { data: std.bytes.of_str("abc"), done: false }
+    assert bodies.read(first, 9) == .Some(http.ClientBodyChunk { data: std.bytes.of_str("de"), done: true })
+    assert bodies.read(second, 9) == .Some(http.ClientBodyChunk { data: [], done: true })
+    let _ = bodies.open.remove(first)
+    assert bodies.read(first, 9) is .None
 }
