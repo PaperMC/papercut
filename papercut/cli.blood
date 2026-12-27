@@ -2,7 +2,7 @@ namespace papercut
 
 /// The toolkit behind Paper, its forks and their plugins: Minecraft's sources, patches, Paperclips and dev bundles
 @derive(cli.Command)
-@cli.Command(name: "papercut")
+@cli.Command(name: "papercutw", after_help: "Shell completions: papercutw --completions bash, zsh or fish")
 pub enum Cli {
     @cli.Command(help: "Set up what the patches go on, and apply them")
     Apply {

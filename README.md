@@ -21,6 +21,18 @@ People working on Paper or a fork run papercut themselves, with the project's `p
 
 `./papercutw --help` lists every command. For plugins, the userdev Gradle plugin runs papercut.
 
+### Shell completions
+
+Save what `./papercutw --completions bash`, `zsh` or `fish` prints to:
+
+| Shell | File |
+|---|---|
+| bash | `~/.local/share/bash-completion/completions/papercutw`, with bash-completion installed |
+| zsh | `_papercutw`, in a folder in your `fpath` |
+| fish | `~/.config/fish/conf.d/papercutw.fish` |
+
+Do it again when a newer papercut has new commands.
+
 ### Starting a fork
 
 Copy `papercutw`, `papercutw.bat` and the `papercut` folder from the upstream's repository, so your fork uses the same version of papercut. Then write a [`papercut.json`](docs/configuration.md), set up the Gradle build, and run `./papercutw apply`.

@@ -19,7 +19,7 @@ priv fn command_line() -> Cli needs { std.sys.Env } fails { cli.Usage } {
 }
 
 priv fn command_spec() -> cli.Spec {
-    cli.with_version(cli.describe<Cli>("papercut"), full_version())
+    cli.with_version(cli.describe<Cli>("papercutw"), full_version())
 }
 
 priv fn print_line(text: str) needs { std.sys.Stdio } fails { Problem } { print_text("$text\n")? }
