@@ -516,6 +516,17 @@ test "a program is replaced as a whole" {
     }
 }
 
+test "scripts run on every platform" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("papercut ")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let path = "${std.r#test.TempDir.path(temp)}/greet"
+        replace_file(path, std.bytes.of_str("#!/bin/sh\necho \"$$1 $$2\"\n"), 0o777)?
+        replace_file("$path.bat", std.bytes.of_str("@echo %1 %2\r\n"), 0o777)?
+        assert run(script(path, "-q :help"), "run it")?.trim() == "-q :help"
+    }
+}
+
 test "an upstream on another papercut" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         write_file("paper/$WRAPPER_PROPERTIES", std.bytes.of_str("# version=9\r\nversion=9.8.7\r\nrepository=https://a.com\r\n"))?

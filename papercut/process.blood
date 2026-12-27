@@ -35,8 +35,10 @@ priv fn with_variables(changes: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env
     out
 }
 
-/// What goes between the folders of `PATH` and between the jars of a classpath.
-priv fn path_separator() -> str { if std.os.windows() { ";" } else { ":" } }
+/// Runs a script that's a `.bat` file on Windows, where only the shell can start one.
+priv fn script(path: str, args: str) -> std.sys.Command needs { std.sys.Env } {
+    if std.os.windows() { std.sys.shell_command("\"$path.bat\" $args") } else { command(path, args.split(" ")) }
+}
 
 /// Like [[run_bytes]], for a program that reads its input.
 priv fn run_with_input(command: std.sys.Command, input: [u8], what: str) -> Vec<u8> needs { std.sys.Process } fails { Problem } {

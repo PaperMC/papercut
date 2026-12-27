@@ -12,7 +12,7 @@ priv fn write_wrapper(version: str) needs { Machine } fails { Problem } {
     replace_file(WRAPPER_PROPERTIES, std.bytes.of_str(properties), 0o666)?
     say("papercutw now runs papercut $pinned")
     if pinned == VERSION { return write_schema()? }
-    let out = start_and_wait(command(if std.os.windows() { "papercutw.bat" } else { "./papercutw" }, ["wrapper", "--own-files"]))?
+    let out = start_and_wait(script("./papercutw", "wrapper --own-files"))?
     if !(out.status is .Code(0)) { fail failed_run("write the files of papercut $pinned", out.stderr) }
     say(out.stderr.trim())
 }
@@ -132,7 +132,7 @@ if [ ! -x "$folder/$program" ]; then
     # A build of a snapshot, such as 1.0-20261226.120000-3, is in the snapshot's folder.
     case $version in *-*-*) path=${version%-*-*}-SNAPSHOT ;; *) path=$version ;; esac
     curl -fsSL --retry 3 -o "$download" "$repository/io/papermc/papercut/$path/papercut-$version-$platform.bin"
-    if command -v sha256sum > /dev/null; then actual=$(sha256sum "$download"); else actual=$(shasum -a 256 "$download"); fi
+    if command -v sha256sum > /dev/null; then actual=$(sha256sum < "$download"); else actual=$(shasum -a 256 < "$download"); fi
     if [ "${actual%% *}" != "$sha256" ]; then
         echo "papercutw: papercut $version for $platform doesn't have the expected hash" >&2
         exit 1
