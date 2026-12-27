@@ -1,17 +1,17 @@
 plugins {
-    `java-gradle-plugin`
-    `maven-publish`
+    id("com.gradle.plugin-publish") version "2.2.1"
     signing
 }
 
 group = "io.papermc"
 version = Regex("VERSION: str = \"(.+)\"").find(file("../papercut/version.blood").readText())!!.groupValues[1]
 
-java { withSourcesJar() }
-
 tasks.withType<JavaCompile>().configureEach { options.release = 17 }
 
 gradlePlugin {
+    website = "https://github.com/PaperMC/papercut"
+    vcsUrl = "https://github.com/PaperMC/papercut"
+    plugins.configureEach { tags = listOf("paper", "minecraft") }
     plugins.register("settings") {
         id = "io.papermc.papercut.settings"
         implementationClass = "io.papermc.papercut.gradle.PapercutSettingsPlugin"
@@ -37,11 +37,13 @@ publishing {
             }
         }
     }
-    val kind = if (version.toString().endsWith("-SNAPSHOT")) "snapshots" else "releases"
-    repositories {
-        maven(providers.gradleProperty("repository").orElse("https://artifactory.papermc.io/artifactory/$kind/")) {
-            name = "paper"
-            if (url.scheme != "file") credentials(PasswordCredentials::class)
+    // Releases go to the Gradle Plugin Portal, which doesn't take snapshots
+    if (version.toString().endsWith("-SNAPSHOT")) {
+        repositories {
+            maven(providers.gradleProperty("repository").orElse("https://artifactory.papermc.io/artifactory/snapshots/")) {
+                name = "paper"
+                if (url.scheme != "file") credentials(PasswordCredentials::class)
+            }
         }
     }
 }

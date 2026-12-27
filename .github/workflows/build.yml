@@ -1,6 +1,7 @@
 # Builds and tests every branch on every platform, and publishes papercut and its Gradle plugins:
 #   - a push to main with a -SNAPSHOT version goes to Paper's snapshots
-#   - a published GitHub release goes to Paper's releases. Its tag has to be v and the version
+#   - a published GitHub release goes to Paper's releases, and its Gradle plugins to the Gradle Plugin Portal.
+#     Its tag has to be v and the version
 # The version is in papercut/version.blood.
 name: Build
 
@@ -139,5 +140,13 @@ jobs:
         env:
           ORG_GRADLE_PROJECT_paperUsername: ${{ secrets.ARTIFACTORY_USERNAME }}
           ORG_GRADLE_PROJECT_paperPassword: ${{ secrets.ARTIFACTORY_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.PAPERMC_GPG_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.PAPERMC_GPG_PASSWORD }}
+      - name: Sign and publish a release's Gradle plugins
+        if: github.event_name == 'release'
+        run: ./publish/gradlew -p publish publishPlugins --no-daemon --stacktrace
+        env:
+          GRADLE_PUBLISH_KEY: ${{ secrets.GRADLE_PLUGIN_PORTAL_KEY }}
+          GRADLE_PUBLISH_SECRET: ${{ secrets.GRADLE_PLUGIN_PORTAL_SECRET }}
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.PAPERMC_GPG_KEY }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.PAPERMC_GPG_PASSWORD }}
