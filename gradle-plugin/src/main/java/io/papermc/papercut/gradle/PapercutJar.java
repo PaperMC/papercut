@@ -10,10 +10,15 @@ import org.gradle.api.tasks.UntrackedTask;
 /** One of Minecraft's jars. */
 @UntrackedTask(because = "Only papercut knows if anything changed")
 public abstract class PapercutJar extends PapercutTask {
-    /** {@code server-jar} for Mojang's server jar with its libraries inside, or {@code minecraft-jar} for Minecraft on its own. */
+    /** Called by Gradle. Use {@code tasks.register}. */
+    public PapercutJar() {
+    }
+
+    /** {@return {@code server-jar} for Mojang's server jar with its libraries inside, or {@code minecraft-jar} for Minecraft on its own} */
     @Input
     public abstract Property<String> getCommand();
 
+    /** {@return the jar} */
     @OutputFile
     public abstract RegularFileProperty getOutput();
 

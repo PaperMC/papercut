@@ -22,19 +22,21 @@ import org.gradle.work.DisableCachingByDefault;
 /** Patched files replace the ones in a library, so they have to be from the version of it that's used. */
 @DisableCachingByDefault(because = "It only compares two lists")
 public abstract class CheckPatchedLibraries extends DefaultTask {
-    /** What papercut patches, as {@code group:name:version}. */
+    /** {@return what papercut patches, as {@code group:name:version}} */
     @Input
     public abstract ListProperty<String> getPatched();
 
-    /** Everything on the runtime classpath, written the same way. */
+    /** {@return everything on the runtime classpath, written the same way} */
     @Input
     public abstract SetProperty<String> getUsed();
 
+    /** Called by Gradle. Use {@code tasks.register}. */
     public CheckPatchedLibraries() {
         // There's nothing to make, so it only has to pass once.
         this.getOutputs().upToDateWhen(task -> true);
     }
 
+    /** Fails if a patched library is missing, or if the build uses another version of it. */
     @TaskAction
     public void check() {
         final Set<String> used = this.getUsed().get();

@@ -11,7 +11,12 @@ public final class Papercut {
     private Papercut() {
     }
 
-    /** The folder with {@code papercut.json}: the project's own, or the closest one above it. Null if there is none. */
+    /**
+     * Finds the folder with {@code papercut.json}: the project's own, or the closest one above it.
+     *
+     * @param project the project to start from
+     * @return the folder, or null if there is none
+     */
     public static Path folder(final Project project) {
         final Path root = project.getRootDir().toPath();
         for (Path folder = project.getProjectDir().toPath(); folder != null && folder.startsWith(root); folder = folder.getParent()) {
@@ -22,7 +27,12 @@ public final class Papercut {
         return null;
     }
 
-    /** The {@code papercutw} next to the project's {@code papercut.json}. */
+    /**
+     * Finds the {@code papercutw} next to {@code papercut.json}.
+     *
+     * @param folder the folder both are in
+     * @return the script for this operating system
+     */
     public static Path wrapper(final Path folder) {
         final String name = File.separatorChar == '\\' ? "papercutw.bat" : "papercutw";
         final Path wrapper = folder.resolve(name);

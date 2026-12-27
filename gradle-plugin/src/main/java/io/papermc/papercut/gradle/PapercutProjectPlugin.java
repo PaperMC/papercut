@@ -21,6 +21,11 @@ import org.gradle.jvm.toolchain.JavaToolchainService;
  * themselves.
  */
 public abstract class PapercutProjectPlugin implements Plugin<Project> {
+    /** Called by Gradle when a build applies the plugin. */
+    public PapercutProjectPlugin() {
+    }
+
+    /** {@return what finds the project's JDK} */
     @Inject
     protected abstract JavaToolchainService getToolchains();
 

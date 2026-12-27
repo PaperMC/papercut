@@ -22,10 +22,15 @@ import org.gradle.work.DisableCachingByDefault;
 /** Makes a Paperclip from a bundler jar. Unlike the others, everything it depends on is known. */
 @DisableCachingByDefault(because = "Making it again is about as fast as downloading it")
 public abstract class PapercutPaperclip extends PapercutTask {
+    /** Called by Gradle. Use {@code tasks.register}. */
+    public PapercutPaperclip() {
+    }
+
+    /** {@return the jar to make a Paperclip from} */
     @Classpath
     public abstract RegularFileProperty getBundlerJar();
 
-    /** The Minecraft version and the papercut that runs, which can be a local build. */
+    /** {@return the files with the Minecraft version and the papercut that runs, which can be a local build} */
     @InputFiles
     @PathSensitive(PathSensitivity.NONE)
     protected FileCollection getVersions() {
@@ -50,12 +55,15 @@ public abstract class PapercutPaperclip extends PapercutTask {
         });
     }
 
+    /** {@return what reads environment variables and files} */
     @Inject
     protected abstract ProviderFactory getProviders();
 
+    /** {@return what makes collections of files} */
     @Inject
     protected abstract ProjectLayout getLayout();
 
+    /** {@return the Paperclip} */
     @OutputFile
     public abstract RegularFileProperty getOutput();
 

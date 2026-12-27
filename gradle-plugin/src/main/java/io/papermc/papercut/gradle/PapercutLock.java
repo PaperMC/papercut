@@ -20,7 +20,12 @@ public record PapercutLock(String minecraft, String mache, String machePath, Lis
 
     private static final String SOURCES = ":sources";
 
-    /** The lock of a project's {@link Papercut#folder}. */
+    /**
+     * Reads the lock in a project's {@link Papercut#folder}.
+     *
+     * @param project the project
+     * @return what the lock says
+     */
     public static Provider<PapercutLock> of(final Project project) {
         return project.getProviders().fileContents(project.getLayout().file(project.provider(() -> Papercut.folder(project).resolve(FILE).toFile())))
             .getAsText().map(PapercutLock::parse);

@@ -26,22 +26,28 @@ public abstract class PapercutDevBundle extends PapercutTask {
     /** The format papercut makes, for the published metadata. The same as in {@code dev_bundle.blood}. */
     public static final int FORMAT_VERSION = 9;
 
+    /** Called by Gradle. Use {@code tasks.register}. */
+    public PapercutDevBundle() {
+    }
+
+    /** {@return the server jar with its libraries inside} */
     @Classpath
     public abstract RegularFileProperty getBundlerJar();
 
-    /** The folders with the project's sources. */
+    /** {@return the folders with the project's sources} */
     @InputFiles
     @PathSensitive(PathSensitivity.RELATIVE)
     public abstract ConfigurableFileCollection getSources();
 
-    /** The coordinates of every library plugins compile against, with its exact version. */
+    /** {@return the coordinates of every library plugins compile against, with its exact version} */
     @Input
     public abstract ListProperty<String> getCompileLibraries();
 
-    /** The coordinates of every library the server runs with, with its exact version. */
+    /** {@return the coordinates of every library the server runs with, with its exact version} */
     @Input
     public abstract ListProperty<String> getRuntimeLibraries();
 
+    /** {@return the dev bundle} */
     @OutputFile
     public abstract RegularFileProperty getOutput();
 

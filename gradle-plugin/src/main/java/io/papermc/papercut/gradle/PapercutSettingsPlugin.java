@@ -12,6 +12,10 @@ import org.gradle.api.initialization.Settings;
  * projects, so it goes in {@code settings.gradle.kts}.
  */
 public final class PapercutSettingsPlugin implements Plugin<Settings> {
+    /** Called by Gradle when a build applies the plugin. */
+    public PapercutSettingsPlugin() {
+    }
+
     @Override
     public void apply(final Settings settings) {
         final Path root = settings.getRootDir().toPath();
