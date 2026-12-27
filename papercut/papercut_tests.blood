@@ -332,6 +332,9 @@ priv fn user_result(text: str) -> str {
     try { std.json.encode(read_user("config.json", quoted(text))?) } catch { Problem { message } => message }
 }
 
+/// Windows puts `\` between folders.
+priv fn slashes(path: str) -> str { path.replace("\\", "/") }
+
 test "the user's own settings" {
     provide { std.sys.Clock.Live, std.sys.Env.Empty } {
         let user = read_user("config.json", quoted("{
@@ -349,8 +352,8 @@ test "the user's own settings" {
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me")])?) } { assert Store.open(user)?.root == "/big/v1" }
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PAPERCUT_STORE", "/s")])?) } { assert Store.open(user)?.root == "/s/v1" }
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PAPERCUT_STORE", ""), ("HOME", "/me")])?) } { assert Store.open(user)?.root == "/big/v1" }
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me")])?) } { assert user_config_path() == .Some("/me/.config/papercut/config.json") }
-        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me"), ("XDG_CONFIG_HOME", "/x")])?) } { assert user_config_path() == .Some("/x/papercut/config.json") }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me")])?) } { assert slashes(user_config_path() ?? "") == "/me/.config/papercut/config.json" }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/me"), ("XDG_CONFIG_HOME", "/x")])?) } { assert slashes(user_config_path() ?? "") == "/x/papercut/config.json" }
     }
 }
 
@@ -450,9 +453,9 @@ test "the usual folders" {
     ]
     for (variables, cache, config, state) in cases {
         provide { std.sys.Env.Fixed(std.sys.EnvMap.from(variables)?) } {
-            assert Store.open(user)?.root == "$cache/papercut/v1"
-            assert user_config_path() == .Some("$config/papercut/config.json")
-            assert state_dir()? == "$state/papercut"
+            assert slashes(Store.open(user)?.root) == "$cache/papercut/v1"
+            assert slashes(user_config_path() ?? "") == "$config/papercut/config.json"
+            assert slashes(state_dir()?) == "$state/papercut"
         }
     }
 }
