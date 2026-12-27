@@ -45,6 +45,17 @@ priv fn git_with_index(dir: str, index: str, args: Vec<str>) -> str needs { std.
     run(git, "run git ${args[0]}")?
 }
 
+/// Like [[git_with_index]], for an index of the files in another folder. Everything that writes the index has to
+/// know the folder, or Git misses files that changed in the same second. This uses the person's own settings,
+/// such as `core.autocrlf`, because the files were checked out with them.
+priv fn git_with_files(repository: str, folder: str, index: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    let all: Vec<str> = ["-C", folder.clone(), "-c", "core.fsmonitor=false", "--git-dir=$repository", "--work-tree=$folder"]
+    all.append_cloned(args)
+    let git = command("git", all)
+    git.env = .Some(with_variables([("GIT_INDEX_FILE", index.clone())]))
+    run(git, "run git ${args[0]} in $folder")?
+}
+
 /// Commits everything with some options for `git commit`, and tags it.
 priv fn commit_all(dir: str, name: str, options: Vec<str>) needs { std.sys.Process } fails { Problem } {
     let _ = git(dir, ["add", "-A", "-f", "."])?

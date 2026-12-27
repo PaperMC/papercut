@@ -208,15 +208,12 @@ pub fn Store.snapshot(store: Store, from: Upstream) -> Option<Upstream> needs { 
     defer std.sys.Fs.close_quiet(move lock)
     // Git leaves this behind when papercut is stopped
     remove("$index.lock")?
-    let _ = git_with_index(mirror, index, ["read-tree", "-i", "-m", head.clone()]) catch { Problem { .. } => {
+    let _ = git_with_files(mirror, folder, index, ["read-tree", "-i", "-m", head.clone()]) catch { Problem { .. } => {
         remove(index)?
-        git_with_index(mirror, index, ["read-tree", head.clone()])?
+        git_with_files(mirror, folder, index, ["read-tree", head.clone()])?
     } }
-    // This uses the person's own settings, such as `core.autocrlf`, because the files were checked out with them.
-    let add = command("git", ["-C", folder.clone(), "-c", "core.fsmonitor=false", "--git-dir=$mirror", "--work-tree=$folder", "add", "-A"])
-    add.env = .Some(with_variables([("GIT_INDEX_FILE", index.clone())]))
-    let _ = run(add, "read ${from.path}")?
-    let tree = git_with_index(mirror, index, ["write-tree"])?.trim()
+    let _ = git_with_files(mirror, folder, index, ["add", "-A"])?
+    let tree = git_with_files(mirror, folder, index, ["write-tree"])?.trim()
     if tree == git(mirror, ["rev-parse", "$head^{tree}"])?.trim() { return .Some(own) }
     let save = git_command(mirror, ["commit-tree", tree, "-p", head, "-m", "Local changes"])
     // With fixed dates, the same files always make the same commit, so the store finds the earlier results.
