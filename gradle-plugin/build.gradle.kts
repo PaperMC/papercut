@@ -49,9 +49,10 @@ publishing {
 }
 
 // Only the workflow has the key, and only for releases. With an empty key or a wrong password, publishing fails.
-if (providers.gradleProperty("signingKey").isPresent) {
-    signing {
+// The portal's plugin signs everything if it can.
+signing {
+    isRequired = providers.gradleProperty("signingKey").isPresent
+    if (isRequired) {
         useInMemoryPgpKeys(providers.gradleProperty("signingKey").get(), providers.gradleProperty("signingPassword").orNull)
-        sign(publishing.publications)
     }
 }
