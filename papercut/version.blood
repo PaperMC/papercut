@@ -1,7 +1,7 @@
 namespace papercut
 
-/// The release this is. `publish/` reads it from here too.
-priv const VERSION: str = "0.1.0"
+/// The version this is. `publish/` reads it from here too.
+priv const VERSION: str = "0.0.1-SNAPSHOT"
 
 /// The commit a snapshot was built from. The build workflow fills it in, and it stays empty in Git.
 priv const COMMIT: str = ""
