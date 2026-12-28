@@ -56,7 +56,7 @@ priv fn dev_server(store: Store, move files: DevFiles) -> str needs { Machine } 
         copy_files("${vanilla_sources.dir}/java", work, files_under("${vanilla_sources.dir}/java")?)?
         let patches = "${unpacked.dir}/$BUNDLE_PATCHES"
         let result = apply_patches(patches, work, "", diffpatch.Options { mode: .Exact })?
-        if result.rejected > 0 { fail problem("${result.rejected} hunks of the dev bundle's patches failed") }
+        if result.rejected > 0 { fail problem("the dev bundle's patches: ${result.failures("file not found", "")}") }
         let new_files = [file.clone() for file in files_under(patches)? if !file.ends_with(".patch")]
         copy_files(patches, work, new_files)?
         // This keeps the jar's compressed entries, so only the sources have to be compressed.

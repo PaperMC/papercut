@@ -575,17 +575,25 @@ test "a Minecraft update merges patches of files with any name" {
     }
 }
 
+test "failed hunks name their files" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let patch = "--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+        for file in ["fits", "lib/Gone", "other"] { write_file("$root/patches/$file.patch", std.bytes.of_str(patch))? }
+        write_file("$root/out/fits", std.bytes.of_str("old\n"))?
+        write_file("$root/out/other", std.bytes.of_str("something else\n"))?
+        let done = apply_patches("$root/patches", "$root/out", "", diffpatch.Options {})?
+        assert done.failures("missing", "rejected") == "2 hunks failed, see rejected\n  lib/Gone: missing\n  other: 1 of 1"
+    }
+}
+
 test "problems say where to look" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let temp = std.r#test.TempDir.with_prefix("papercut-")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let root = std.r#test.TempDir.path(temp)
-        let c = Checkout { name: "x", dir: "$root/out", patches: "", features: "", rejects: "$root/rejected", git_patches: false, libraries: true }
-        for file in ["out/there.java", "rejected/there.java.patch.rej", "rejected/lib/Gone.java.patch.rej"] { write_file("$root/$file", [])? }
-        c.list_missing()?
-        let said = std.sys.Stdio.Capture.stderr_text()?
-        assert said.contains("patchedLibraries):\n  lib/Gone.java") && !said.contains("there.java")
-
         // Any program that fails and prints something does.
         let failed = try run_logged(command("git", ["no-such-command"]), "$root/logs/tool.log", "try it")
         assert failed is .Err(e) && e.message.contains("Full log: $root/logs/tool.log")
@@ -600,9 +608,14 @@ test "problems say where to look" {
         let mc = parse(MINIMAL)?.minecraft
         mc.access_transformers = "$root/x.at"
         write_file(mc.access_transformers, std.bytes.of_str("# Only a comment\n\n"))?
-        assert access_transformers(mc)? == ""
+        assert access_transformers(mc)?.is_empty()
         write_file(mc.access_transformers, std.bytes.of_str("# A comment\n\npublic a.B c\n"))?
-        assert access_transformers(mc)?.lines()[2] == "public a.B c"
+        mc.patches.features = "$root/features"
+        write_file("$root/features/0001-None.patch", std.bytes.of_str("Subject: None\n\ndiff --git a/x b/x\n"))?
+        write_file("$root/features/0002-Some.patch", std.bytes.of_str("Subject: Some\n\n== AT ==\npublic a.D\n\ndiff --git a/x b/x\n"))?
+        let found = access_transformers(mc)?
+        assert found.len() == 2 && found[0].from == mc.access_transformers && !found[0].in_patch && found[0].text.lines()[2] == "public a.B c"
+        assert found[1].from.ends_with("0002-Some.patch") && found[1].in_patch && found[1].text.trim() == "public a.D"
     }
 }
 

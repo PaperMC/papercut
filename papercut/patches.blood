@@ -1,8 +1,12 @@
 namespace papercut
 
 /// How many hunks fit, and how.
-@derive(Copy)
-pub struct Applied { exact: u64 = 0, moved: u64 = 0, fuzzy: u64 = 0, rejected: u64 = 0 }
+pub struct Applied { exact: u64 = 0, moved: u64 = 0, fuzzy: u64 = 0, rejected: u64 = 0
+    failed: Vec<Failed> = []
+}
+
+/// A file with hunks that don't fit. Every hunk is rejected if the file doesn't exist.
+priv struct Failed { file: str, exists: bool, rejected: u64, hunks: u64 }
 
 pub fn Applied.hunks(a: Applied) -> u64 { a.exact + a.moved + a.fuzzy + a.rejected }
 
@@ -10,14 +14,21 @@ pub fn Applied.summary(a: Applied) -> str {
     "${a.hunks() - a.rejected} of ${a.hunks()} hunks: ${a.exact} exact, ${a.moved} moved, ${a.fuzzy} fuzzy"
 }
 
-priv struct Job { patch: str, source: str, reject: str, options: diffpatch.Options }
+/// Lists the files with hunks that don't fit, and says `missing` for the ones that don't exist. `rejects`
+/// is the folder with the hunks, if they were saved.
+pub fn Applied.failures(a: Applied, missing: str, rejects: str) -> str {
+    let out = "${a.rejected} ${if a.rejected == 1 { "hunk" } else { "hunks" }} failed${if rejects == "" { "" } else { ", see $rejects" }}"
+    for f in a.failed { out.push("\n  ${f.file}: ${if f.exists { "${f.rejected} of ${f.hunks}" } else { missing }}") }
+    out
+}
+
+priv struct Job { file: str, patch: str, source: str, reject: str, options: diffpatch.Options }
 
 priv fn apply_one(job: Job) -> Applied needs { std.sys.Fs } fails { Problem } {
     let text = read_text(job.patch)?
     let there = exists(job.source)
     let old = if there { read_text(job.source)? } else { "" }
     let done = diffpatch.patch_text(old, text, job.options) catch { e => fail problem("${job.patch}:${e.line}: ${e.message}") }
-    // If the file is gone, for example because Minecraft removed it, every hunk is rejected.
     if there || done.creates {
         if done.deletes && done.rejects is .None { remove(job.source)? } else { write_file(job.source, done.text)? }
     }
@@ -32,6 +43,7 @@ priv fn apply_one(job: Job) -> Applied needs { std.sys.Fs } fails { Problem } {
             .Access | .Fuzzy { .. } => { count.fuzzy += 1 },
         }
     }
+    if count.rejected > 0 { count.failed.push(Failed { file: job.file.clone(), exists: there, rejected: count.rejected, hunks: count.hunks() }) }
     count
 }
 
@@ -42,14 +54,15 @@ priv fn apply_patches(patches: str, sources: str, rejects: str, options: diffpat
     let jobs: Vec<Job> = []
     for file in files_under(patches)? {
         let source = std.text.strip_suffix(file, ".patch") catch { NotFound {} => continue }
-        jobs.push(Job { patch: "$patches/$file", source: "$sources/$source", reject: if rejects == "" { "" } else { "$rejects/$file.rej" }, options })
+        jobs.push(Job { file: source.clone(), patch: "$patches/$file", source: "$sources/$source", reject: if rejects == "" { "" } else { "$rejects/$file.rej" }, options })
     }
     let total = Applied {}
-    for one in map_each(jobs, 4, { job => try apply_one(job) })? {
+    for one in move map_each(jobs, 4, { job => try apply_one(job) })? {
         total.exact += one.exact
         total.moved += one.moved
         total.fuzzy += one.fuzzy
         total.rejected += one.rejected
+        total.failed.append_cloned(one.failed)
     }
     total
 }

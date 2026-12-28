@@ -49,7 +49,7 @@ mache has the same commands as Paper, except for roulette. `apply` and `rebuild`
 **What you can run into**
 - `// Paper-AT:` comments aren't supported.
 - An upstream has to be a full commit hash or a folder. paperweight's `ref` also takes a branch or tag.
-- A missing access transformer file is an error if the config names it.
+- A missing access transformer file is an error if the config names it, and so is an access transformer whose target doesn't exist.
 - `single-files` covers all of `upstreamFiles`. paperweight has one task for the server's files and one for the rest.
 - `rebuild` stops during an unfinished `git rebase`. paperweight then only keeps the patches replayed so far.
 - One patch set can have its own options. `gitFilePatches` only covers the project's own patches, not its upstream's.

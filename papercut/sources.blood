@@ -24,7 +24,7 @@ priv fn mache_sources(store: Store, recipe: Recipe, game: Vanilla, java: Java) -
         copy_files("${vanilla.dir}/java", "$dir/java", files_under("${vanilla.dir}/java")?)?
         // mache's patches were made from this exact source, so they have to match exactly.
         let done = apply_patches(recipe.patches, "$dir/java", "$dir/rejects", diffpatch.Options { mode: .Exact })?
-        if done.rejected > 0 { fail problem("${done.rejected} hunks of mache's patches failed") }
+        if done.rejected > 0 { fail problem("mache's patches: ${done.failures("file not found", "")}") }
     }?
 }
 
@@ -45,9 +45,9 @@ priv fn base_sources(world: World) -> Step needs { Machine } fails { Problem } {
     let mache = mache_sources(store, recipe, world.game, world.java()?)?
     let transformers = access_transformers(mc)?
     let access = Step { dir: mache.dir.clone(), key: mache.key.clone() }
-    if transformers != "" {
+    if transformers.len() > 0 {
         access = store.step("access", ["2", mache.key.clone(), world.transform_key(transformers)?]) { dir =>
-            world.transform(mc.access_transformers, transformers, "${mache.dir}/java", "$dir/java", "$dir/at.cfg")?
+            world.transform(transformers, "${mache.dir}/java", "$dir/java", "$dir/transformers")?
         }?
     }
 
@@ -72,23 +72,30 @@ priv fn base_sources(world: World) -> Step needs { Machine } fails { Problem } {
 }
 
 /// Changes when the result of the access transformers can change for the same sources.
-pub fn World.transform_key(world: World, transformers: str) -> str needs { Machine } fails { Problem } {
-    let all = "$JST_HASH ${world.java()?.version} ${world.game.key} ${without_comments(transformers)}"
+pub fn World.transform_key(world: World, transformers: [Transformers]) -> str needs { Machine } fails { Problem } {
+    let all = "2 $JST_HASH ${world.java()?.version} ${world.game.key}"
+    for one in transformers { all.push(" ${one.text}") }
     for library in world.recipe.compile_libraries { all.push(" ${library.hash}") }
     sha256_hex(std.bytes.of_str(all))
 }
 
-/// Applies `transformers`, which start with the lines of `file`, so the line numbers in errors are right.
-pub fn World.transform(world: World, file: str, transformers: str, from: str, to: str, list: str) needs { Machine } fails { Problem } {
+/// Applies access transformers to the sources in `from`. The ones in patches first go to files in `temp`.
+pub fn World.transform(world: World, transformers: [Transformers], from: str, to: str, temp: str) needs { Machine } fails { Problem } {
     say("Applying access transformers")
     let tool = jst(world.store)?
-    write_file(list, std.bytes.of_str(transformers))?
     let args: Vec<str> = ["-Xmx1G", "-jar", tool, "--in-format=FOLDER", "--out-format=FOLDER", "--hidden-prefix=.git",
-        "--enable-accesstransformers", "--access-transformer=$list", "--access-transformer-inherit-method=true"]
+        "--enable-accesstransformers", "--access-transformer-inherit-method=true", "--access-transformer-validation=ERROR"]
+    for one in transformers {
+        let file = if one.in_patch { "$temp/${leaf(one.from)}" } else { one.from.clone() }
+        if one.in_patch { write_file(file, std.bytes.of_str(one.text))? }
+        args.push("--access-transformer=$file")
+    }
     for library in world.game.libraries { args.push("--classpath=$library") }
     for library in world.store.fetch(world.recipe.compile_libraries)? { args.push("--classpath=$library") }
     args.append_move([from.clone(), to.clone()])
-    let _ = run(command(world.java()?.program, args), "apply access transformers from ${if file == "" { "the feature patches" } else { file }}")?
+    // JST doesn't name the file if it can't read a line.
+    let files = std.text.join([one.from.clone() for one in transformers], ", ")
+    let _ = run(command(world.java()?.program, args), "apply access transformers from $files")?
 }
 
 priv fn base_resources(store: Store, game: Vanilla) -> Step needs { Machine } fails { Problem } {
@@ -111,25 +118,24 @@ priv fn end_line(path: str) needs { std.sys.Fs } fails { Problem } {
     write_file(path, std.bytes.of_str("$text\n"))?
 }
 
-/// The lines of the project's file, then those in the descriptions of its feature patches. Empty if there
-/// are only comments.
-priv fn access_transformers(mc: Minecraft) -> str needs { std.sys.Fs } fails { Problem } {
-    let lines: Vec<str> = []
-    if mc.access_transformers != "" { lines = read_text(mc.access_transformers)?.lines() }
+/// Access transformers, and the file they come from.
+priv struct Transformers { from: str, text: str, in_patch: bool }
+
+/// The project's access transformers, and the ones written in the descriptions of its feature patches.
+priv fn access_transformers(mc: Minecraft) -> Vec<Transformers> needs { std.sys.Fs } fails { Problem } {
+    let out: Vec<Transformers> = []
+    if mc.access_transformers != "" { out.push(Transformers { from: mc.access_transformers.clone(), text: read_text(mc.access_transformers)?, in_patch: false }) }
     for patch in feature_patches(mc.patches.features)? {
+        let lines: Vec<str> = []
         let reading = false
         for line in read_text(patch)?.lines() {
             if line.starts_with("diff --git a/") || std.text.lower(line).starts_with("co-authored-by: ") { break }
             if reading { lines.push(line.clone()) }
             if line.starts_with("== AT ==") { reading = true }
         }
+        out.push(Transformers { from: patch.clone(), text: std.text.join(lines, "\n"), in_patch: true })
     }
-    let all = std.text.join(lines, "\n")
-    if without_comments(all) == "" { "" } else { all }
-}
-
-priv fn without_comments(transformers: str) -> str {
-    std.text.join([line.clone() for line in transformers.lines() if line.trim() != "" && !line.starts_with("#")], "\n")
+    [one.clone() for one in out if one.text.lines().any({ line => line.trim() != "" && !line.starts_with("#") })]
 }
 
 priv fn feature_patches(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {

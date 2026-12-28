@@ -74,7 +74,7 @@ pub fn Checkout.apply_or_move(c: Checkout, base: Base, old: Option<Before>) need
     commit_files(c)?
     c.record(Progress { head: c.head()? })?
     say("${c.name}: applied ${waiting.len() - failed.len()} of ${waiting.len()} file patches")
-    if failed.len() > 0 { say("${c.name}: moved ${failed.len()} to ${c.rejects}") }
+    if failed.len() > 0 { say("${c.name}: moved ${failed.len()} to ${c.rejects}:\n${std.text.join(["  ${one.file}" for one in failed], "\n")}") }
 }
 
 /// A file patch by its path in the patch folder, and where to read it.
