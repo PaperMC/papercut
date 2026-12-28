@@ -575,6 +575,25 @@ test "a Minecraft update merges patches of files with any name" {
     }
 }
 
+test "problems say where to look" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let c = Checkout { name: "x", dir: "$root/out", patches: "", features: "", rejects: "$root/rejected", git_patches: false, libraries: true }
+        for file in ["out/there.java", "rejected/there.java.patch.rej", "rejected/lib/Gone.java.patch.rej"] { write_file("$root/$file", [])? }
+        c.list_missing()?
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("patchedLibraries):\n  lib/Gone.java") && !said.contains("there.java")
+
+        // Any program that fails and prints something does.
+        let store = Store { root: root.clone() }
+        let failed = try store.run_tool(Java { program: "git", version: "" }, ["no-such-command"], "tool", "try it")
+        assert failed is .Err(e) && e.message.contains("$root/logs/tool.log")
+        assert read_text("$root/logs/tool.log")?.contains("no-such-command")
+    }
+}
+
 test "feature patches before the first changed one stay" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let temp = std.r#test.TempDir.with_prefix("papercut-")?

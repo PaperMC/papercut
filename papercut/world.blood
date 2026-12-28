@@ -262,7 +262,7 @@ priv fn fork_sources(world: World, i: u64) -> Step needs { Machine } fails { Pro
         say("Preparing the Minecraft sources for ${config.name}")
         let _ = git(dir, ["clone", "-q", upstream.dir.clone(), dir.clone()])?
         if transformers != "" {
-            world.transform(transformers, upstream.dir, dir, "$dir/.git/at.cfg")?
+            world.transform(config.name, transformers, upstream.dir, dir, "$dir/.git/at.cfg")?
             commit_as(dir, "ATs", "${config.name} ATs")?
         }
         imports.add(world.store, world.chain[i].libraries, dir)?

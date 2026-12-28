@@ -191,7 +191,7 @@ priv fn run_codebook(store: Store, recipe: Recipe, game: Vanilla, java: Java) ->
                 .replace("{input}", game.jar))
         }
         make_dir("$out/tmp")?
-        let _ = run(command(java.program, args), "run codebook")?
+        store.run_tool(java, args, "codebook", "run codebook")?
         remove("$out/tmp")?
     }?
 }
@@ -213,7 +213,7 @@ priv fn decompile(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> St
         let args: Vec<str> = ["-Xmx4G", "-cp", tools[0].clone(), "org.jetbrains.java.decompiler.main.decompiler.ConsoleDecompiler"]
         args.append_cloned(recipe.decompiler_args)
         args.append_move(["-cfg", "$dir/settings.txt", "${named.dir}/named.jar", "$dir/sources.jar"])
-        let _ = run(command(java.program, args), "decompile")?
+        store.run_tool(java, args, "decompiler", "decompile")?
         unpack(open_jar("$dir/sources.jar")?, "$dir/java") { path => path.ends_with(".java") }?
         remove("$dir/sources.jar")?
         remove("$dir/settings.txt")?

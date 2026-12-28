@@ -32,6 +32,8 @@ pub enum FilesResult {
 pub struct Checkout { name: str, dir: str, patches: str, features: str, rejects: str
     git_patches: bool
     filter: bool = true
+    /// Patches can also be for files from `patchedLibraries`.
+    libraries: bool = false
     /// Use the person's own Git settings, such as merge tools. Always off in the store.
     personal: bool = true
 }
@@ -187,8 +189,8 @@ pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, option
         commit_files(c)?
         say(if done.hunks() > 0 { "${c.name}: applied ${done.summary()}" } else { "${c.name}: no file patches" })
         if done.rejected > 0 {
-            let where = if rejects == "" { "" } else { ". They're in $rejects" }
-            say("${c.name}: ${done.rejected} hunks didn't fit$where")
+            say("${c.name}: ${done.rejected} failed${if rejects == "" { "" } else { ", see $rejects" }}")
+            if rejects != "" { c.list_missing()? }
             return .Rejected
         }
     }
@@ -199,6 +201,18 @@ pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, option
     }
     if !then_features { c.tidy() }
     .Applied
+}
+
+/// Lists the files that rejected patches are for but that don't exist.
+pub fn Checkout.list_missing(c: Checkout) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let missing: Vec<str> = []
+    for reject in files_under(c.rejects)? {
+        let file = without_end(reject, ".patch.rej")
+        if !exists("${c.dir}/$file") { missing.push("  $file") }
+    }
+    if missing.is_empty() { return }
+    let hint = if c.libraries { " (check patchedLibraries)" } else { "" }
+    say("${c.name}: files not found$hint:\n${std.text.join(missing, "\n")}")
 }
 
 /// Applies the feature patches on top of the `file` commit, and returns whether they all fit. `ready`

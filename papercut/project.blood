@@ -4,7 +4,7 @@ priv fn source_checkout(config: Config) -> Checkout {
     let mc = config.minecraft
     Checkout {
         name: config.name.clone(), dir: "${mc.output}/java", git_patches: mc.patches.options.git_file_patches ?? false, filter: mc.patches.options.filter_feature_patches ?? true,
-        patches: mc.patches.sources.clone(), features: mc.patches.features.clone(), rejects: "${mc.patches.rejects}/sources",
+        patches: mc.patches.sources.clone(), features: mc.patches.features.clone(), rejects: "${mc.patches.rejects}/sources", libraries: true,
     }
 }
 
@@ -161,7 +161,7 @@ priv fn apply_file(world: World, i: u64, file: UpstreamFile, options: diffpatch.
         text = done.text.to_str() ?? ""
         if done.rejects is .Some(rest) {
             write_file(rejects, rest)?
-            say("${file.output}: some hunks didn't fit. They're in $rejects")
+            say("${file.output}: some hunks failed, see $rejects")
             fits = false
         }
     }

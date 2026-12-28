@@ -28,6 +28,16 @@ priv fn failed_run(what: str, printed: str) -> Problem {
     problem("failed to $what:\n${std.text.join(lines.slice(from, lines.len()), "\n")}")
 }
 
+/// Runs a Java tool. If it fails, everything it printed goes to `NAME.log` in the store's `logs`.
+pub fn Store.run_tool(store: Store, java: Java, args: Vec<str>, name: str, what: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let out = start_and_wait(command(java.program, args))?
+    if out.status is .Code(0) { return }
+    let log = "${store.root}/logs/$name.log"
+    write_file(log, std.bytes.of_str("${out.stdout}${out.stderr}"))?
+    let printed = if out.stderr.trim() == "" { out.stdout } else { out.stderr }
+    fail problem("${failed_run(what, printed).message}\nFull log: $log")
+}
+
 /// This process's variables, with some changed.
 priv fn with_variables(changes: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
     let out = ["$name=$value" for (name, value) in std.sys.Env.vars() if !changes.any({ change => change.0 == name })]

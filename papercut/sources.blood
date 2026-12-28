@@ -47,7 +47,7 @@ priv fn base_sources(world: World) -> Step needs { Machine } fails { Problem } {
     let access = Step { dir: mache.dir.clone(), key: mache.key.clone() }
     if transformers != "" {
         access = store.step("access", ["2", mache.key.clone(), world.transform_key(transformers)?]) { dir =>
-            world.transform(transformers, "${mache.dir}/java", "$dir/java", "$dir/at.cfg")?
+            world.transform(config.name, transformers, "${mache.dir}/java", "$dir/java", "$dir/at.cfg")?
         }?
     }
 
@@ -78,7 +78,8 @@ pub fn World.transform_key(world: World, transformers: str) -> str needs { Machi
     sha256_hex(std.bytes.of_str(all))
 }
 
-pub fn World.transform(world: World, transformers: str, from: str, to: str, list: str) needs { Machine } fails { Problem } {
+/// Applies `transformers`, the access transformers of the project called `name`.
+pub fn World.transform(world: World, name: str, transformers: str, from: str, to: str, list: str) needs { Machine } fails { Problem } {
     say("Applying access transformers")
     let tool = jst(world.store)?
     write_file(list, std.bytes.of_str(transformers))?
@@ -87,7 +88,12 @@ pub fn World.transform(world: World, transformers: str, from: str, to: str, list
     for library in world.game.libraries { args.push("--classpath=$library") }
     for library in world.store.fetch(world.recipe.compile_libraries)? { args.push("--classpath=$library") }
     args.append_move([from.clone(), to.clone()])
-    let _ = run(command(world.java()?.program, args), "apply access transformers")?
+    world.store.run_tool(world.java()?, args, "access-transformers", "apply access transformers for $name") catch { Problem { message } => {
+        // JST only names lines, and this list isn't the project's own file.
+        let kept = "${world.store.root}/logs/access-transformers.cfg"
+        write_file(kept, std.bytes.of_str(transformers))?
+        fail problem("$message\nLine numbers refer to $kept")
+    } }
 }
 
 priv fn base_resources(store: Store, game: Vanilla) -> Step needs { Machine } fails { Problem } {
