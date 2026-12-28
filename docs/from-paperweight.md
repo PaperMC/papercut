@@ -82,6 +82,7 @@ mache has the same commands as Paper, except for roulette. `apply` and `rebuild`
 ## Java and downloads
 
 - A new JDK version or vendor means decompiling again, as in userdev. paperweight only looks at the major version.
+- papercut doesn't have a remote cache yet. For now, each PC has to decompile Minecraft itself, once per version.
 - In a fork, the upstream's steps also run on the fork's JDK. paperweight uses the upstream's own toolchain for those.
 - Gradle picks the JDK while configuring, so it also downloads a missing one earlier.
 - A release in `mavenLocal` that isn't the one in `papercut.lock` is an error. Gradle uses it without a warning.
