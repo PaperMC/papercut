@@ -56,30 +56,40 @@ priv fn git_with_files(repository: str, folder: str, index: str, args: Vec<str>)
     run(git, "run git ${args[0]} in $folder")?
 }
 
-/// Commits everything with some options for `git commit`, and tags it.
-priv fn commit_all(dir: str, name: str, options: Vec<str>) needs { std.sys.Process } fails { Problem } {
-    let _ = git(dir, ["add", "-A", "-f", "."])?
-    commit_added(dir, name, options)?
-}
-
-priv fn commit_added(dir: str, name: str, options: Vec<str>) needs { std.sys.Process } fails { Problem } {
-    let args: Vec<str> = ["commit", "-q", "--allow-empty"]
-    args.append_cloned(options)
-    let _ = git(dir, args)?
-    tag(dir, name)?
-}
-
 /// A new repository whose first commit is empty, so everything has a commit to go on top of.
 priv fn new_repository(dir: str) needs { std.sys.Process } fails { Problem } {
     init(dir, "main")?
-    commit_as(dir, "ROOT", "ROOT")?
+    let _ = git(dir, ["commit", "-q", "--allow-empty", "--author=ROOT <$AUTHOR_EMAIL>", "-m", "ROOT"])?
+    tag(dir, "ROOT")?
 }
 
+priv const AUTHOR_EMAIL: str = "noreply+automated@papermc.io"
+
 /// Commits everything as `author`, and tags it with that name.
-priv fn commit_as(dir: str, author: str, message: str) needs { std.sys.Process } fails { Problem } {
-    // This makes Git put every file in one pack. For thousands of new files, that's faster to write and copy than one object file each.
-    let _ = git(dir, ["-c", "core.bigFileThreshold=1", "add", "-A", "-f", "."])?
-    commit_added(dir, author, ["--author=$author <noreply+automated@papermc.io>", "-m", message.clone()])?
+priv fn commit_as(dir: str, author: str, message: str) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    commit_all(dir, author, author, now_seconds(), message, true)?
+}
+
+/// Commits everything on `main`, and tags it. `git add` and `git commit` alone would write a file for every
+/// blob and folder, which takes Git for Windows about 30 ms each. This way, there are only two packs.
+/// Without `new_files`, Git has most of the files already, and then it's faster if `git add` checks that first.
+priv fn commit_all(dir: str, name: str, author: str, date: i64, message: str, new_files: bool) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    // The threshold makes Git put every file in one pack.
+    let add: Vec<str> = if new_files { ["-c", "core.bigFileThreshold=1"] } else { [] }
+    add.append_move(["add", "-A", "-f", "."])
+    let _ = git(dir, add)?
+    let commit = std.bytes.Bytes.new()
+    commit.push_str("commit refs/heads/main\nmark :1\nauthor $author <$AUTHOR_EMAIL> $date +0000\n")
+    commit.push_str("committer papercut <papercut@localhost> ${now_seconds()} +0000\ndata ${message.len() + 1}\n$message\n\n")
+    commit.push_str("from refs/heads/main^0\ndeleteall\n")
+    for line in git(dir, ["ls-files", "-s", "-z"])?.split("\0") {
+        // `<mode> <blob> 0`, a tab and the file
+        let .Ok(tab) = (try line.find("\t")) else { continue }
+        commit.push_str("M ${line[0..tab - 2]} ${line[tab + 1..line.len()]}\n")
+    }
+    commit.push_str("\nreset refs/tags/$name\nfrom :1\n\n")
+    // The tag can still be on an older commit, and only `--force` moves it.
+    let _ = run_with_input(git_command(dir, ["-c", "fastimport.unpackLimit=1", "fast-import", "--quiet", "--force"]), commit, "commit $message in $dir")?
 }
 
 priv fn tag(dir: str, name: str) needs { std.sys.Process } fails { Problem } { let _ = git(dir, ["tag", "-f", name.clone()])? }

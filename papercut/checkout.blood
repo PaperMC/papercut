@@ -72,8 +72,8 @@ pub fn Checkout.busy(c: Checkout) -> bool needs { std.sys.Fs } {
     exists("${c.dir}/.git/rebase-apply") || exists("${c.dir}/.git/rebase-merge")
 }
 
-/// Resets the folder to its base. Everything else in it is lost.
-pub fn Checkout.start(c: Checkout, base: Base, old: Option<Before>) needs { Machine } fails { Problem } {
+/// Resets the folder to its base, and returns whether it's a new one. Everything else in it is lost.
+pub fn Checkout.start(c: Checkout, base: Base, old: Option<Before>) -> bool needs { Machine } fails { Problem } {
     let fresh = !exists("${c.dir}/.git")
     c.open()?
     let copied = if fresh { c.copy_from(base.repo)? } else { Copied { objects: false, files: false } }
@@ -89,6 +89,7 @@ pub fn Checkout.start(c: Checkout, base: Base, old: Option<Before>) needs { Mach
     // The files that were copied are the ones on the base's `main`.
     if copied.files && base.ref == "refs/heads/main" { let _ = git(c.dir, ["update-ref", "refs/heads/main", "refs/remotes/upstream/main"])? } else { c.reset_to("upstream/main")? }
     tag(c.dir, "base")?
+    fresh
 }
 
 /// Whether a new folder has all Git objects from the store, and all files with a matching index.
@@ -189,15 +190,15 @@ pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, option
         return .Applied
     }
 
-    c.start(base, old)?
+    let fresh = c.start(base, old)?
     if c.git_patches {
         c.apply_git_patches()?
-        commit_files(c)?
+        commit_files(c, fresh)?
     } else {
         // During an update, the rejects hold whole patches that still have to be updated.
         let rejects = if old is .Some(_) { "" } else { c.rejects.clone() }
         let done = apply_patches(c.patches, c.dir, rejects, options)?
-        commit_files(c)?
+        commit_files(c, fresh)?
         say(if done.hunks() > 0 { "${c.name}: applied ${done.summary()}" } else { "${c.name}: no file patches" })
         if done.rejected > 0 {
             let missing = if c.libraries { "file not found (check patchedLibraries)" } else { "file not found" }
@@ -301,8 +302,9 @@ pub fn Checkout.reset_to(c: Checkout, ref: str) needs { std.sys.Process } fails 
     let _ = git(c.dir, ["clean", "-qfdx"])?
 }
 
-priv fn commit_files(c: Checkout) needs { std.sys.Process } fails { Problem } {
-    commit_all(c.dir, "file", ["--author=File <noreply+automated@papermc.io>", "--date=1997-04-20T13:37:42Z", "-m", "${c.name} File Patches"])?
+priv fn commit_files(c: Checkout, fresh: bool) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    // 1997-04-20 13:37:42 UTC
+    commit_all(c.dir, "file", "File", 861_543_462, "${c.name} File Patches", fresh)?
 }
 
 /// Rewrites the file patches from the `file` commit.

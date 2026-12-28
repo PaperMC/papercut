@@ -543,11 +543,11 @@ test "an upstream on another papercut" {
 }
 
 /// A repository with one commit of these files.
-priv fn repository_with(dir: str, files: [(str, str)]) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+priv fn repository_with(dir: str, files: [(str, str)]) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
     make_dir(dir)?
     new_repository(dir)?
     for (file, text) in files { write_file("$dir/$file", std.bytes.of_str(text))? }
-    commit_all(dir, "base", ["-m", "base"])?
+    commit_all(dir, "base", "Test", 0, "base", true)?
 }
 
 test "a Minecraft update merges patches of files with any name" {
@@ -558,7 +558,7 @@ test "a Minecraft update merges patches of files with any name" {
         let old = [(name.clone(), "1\n2\n3\n4\n5\n6\n7\n8\n") for name in ["a.java", "\u{e9}.java", "conflict.java", "removed.java", "z.java"]]
         repository_with("$root/old", old)?
         for (file, text) in old { write_file("$root/old/$file", std.bytes.of_str(text.replace("4\n", "4\npatched\n")))? }
-        commit_all("$root/old", "file", ["-m", "file"])?
+        commit_all("$root/old", "file", "Test", 0, "file", false)?
         rebuild_from_git("$root/old", "$root/patches")?
         copy_files("$root/patches", "$root/old-patches", files_under("$root/patches")?)?
         // The new version changes a line right next to it, which only a merge with the old file can tell apart.

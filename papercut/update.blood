@@ -46,7 +46,7 @@ pub fn Checkout.apply_or_move(c: Checkout, base: Base, old: Option<Before>) need
             if file.ends_with(".patch") && !read_text("${c.patches}/$file")?.contains("\nindex ") { fail problem("apply-or-move needs updatingFrom in $CONFIG, because ${c.patches}/$file isn't in Git's format") }
         }
     }
-    c.start(base, old)?
+    let fresh = c.start(base, old)?
     if old is .Some(o) { c.write_old_patches(o)? }
     let waiting: Vec<Waiting> = []
     for file in files_under(c.patches)? {
@@ -71,7 +71,7 @@ pub fn Checkout.apply_or_move(c: Checkout, base: Base, old: Option<Before>) need
     }
     remove("${c.dir}/.git/old-patches")?
     remove("${c.dir}/.git/merging")?
-    commit_files(c)?
+    commit_files(c, fresh)?
     c.record(Progress { head: c.head()? })?
     say("${c.name}: applied ${waiting.len() - failed.len()} of ${waiting.len()} file patches")
     if failed.len() > 0 { say("${c.name}: moved ${failed.len()} to ${c.rejects}:\n${std.text.join(["  ${one.file}" for one in failed], "\n")}") }
