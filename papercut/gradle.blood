@@ -61,7 +61,7 @@ priv fn open_for_gradle(user: User) -> World needs { Machine } fails { Problem }
 
 /// Mojang's server jar as it was downloaded, with the libraries packed inside.
 pub fn World.server_jar(world: World) -> str needs { Machine } fails { Problem } {
-    if world.recipe.side != "server" { fail problem("this project is for the client, so there's no server jar") }
+    if world.recipe.side != "server" { fail problem("client projects have no server jar") }
     let info = version_info(world.store, world.chain[0].pins.new.minecraft)?
     world.store.fetch([info.downloads.server.remote()])?[0].clone()
 }

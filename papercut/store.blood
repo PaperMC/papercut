@@ -20,7 +20,7 @@ priv const STORE_FORMAT: str = "v1"
 pub fn Store.open(user: User) -> Store needs { std.sys.Env } fails { Problem } {
     if std.sys.Env.var_non_empty("PAPERCUT_STORE") is .Some(root) { return Store { root: "$root/$STORE_FORMAT" } }
     if user.store != "" { return Store { root: "${without_end(user.store, "/")}/$STORE_FORMAT" } }
-    let .Some(cache) = std.sys.cache_dir() else { fail problem("there's no home folder, so there's no place for the store. Set PAPERCUT_STORE") }
+    let .Some(cache) = std.sys.cache_dir() else { fail problem("no home folder for the store. Set PAPERCUT_STORE") }
     Store { root: "$cache/papercut/$STORE_FORMAT" }
 }
 
@@ -76,7 +76,7 @@ priv fn lock_file(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fa
     errdefer std.sys.Fs.close_quiet(move fd)
     let free = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
     if free is .Ok(_) { return fd }
-    say("Waiting for another papercut to finish")
+    say("Waiting for another papercut process")
     std.sys.Fs.lock(fd, .Exclusive) catch { e => fail problem("can't lock $path: ${reason(e)}") }
     fd
 }

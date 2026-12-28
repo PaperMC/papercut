@@ -180,7 +180,7 @@ priv fn read_config(path: str, text: str) -> Config fails { Problem } {
 }
 
 priv fn Config.finish(mut config: Config) fails { Problem } {
-    if config.downloads.repositories.len() == 0 { fail problem("downloads.repositories has to list the Maven repositories to use, such as https://repo.papermc.io/repository/maven-public") }
+    if config.downloads.repositories.len() == 0 { fail problem("downloads.repositories is empty. Add a Maven repository, such as https://repo.papermc.io/repository/maven-public") }
     for url in config.downloads.repositories { if url != MAVEN_LOCAL && !url.starts_with("https://") { fail problem("$url in downloads.repositories has to be $MAVEN_LOCAL or start with https://") } }
     if config.roulette != "" { let _ = split_url(config.roulette) catch { Problem { message } => fail problem("roulette: $message") } }
     config.minecraft.patches.options.fill(config.patch_defaults)
@@ -196,11 +196,11 @@ priv fn Config.finish(mut config: Config) fails { Problem } {
         fail problem("upstreamDirs and upstreamFiles need an upstream")
     }
     if config.upstream is .Some(upstream) {
-        if mc.mache is .Some(_) || mc.sets_recipe() { fail problem("the Minecraft version, mache and its settings come from ${upstream.name}, so they can't be set here") }
+        if mc.mache is .Some(_) || mc.sets_recipe() { fail problem("can't set the Minecraft version or mache here, they come from ${upstream.name}") }
         if upstream.path != "" {
-            if upstream.git != "" || upstream.commit != "" { fail problem("${upstream.name} is either a path, or git and a commit") }
+            if upstream.git != "" || upstream.commit != "" { fail problem("${upstream.name} has both a path and git. Use one") }
         } else {
-            if upstream.git == "" { fail problem("${upstream.name} needs git and a commit, or a path") }
+            if upstream.git == "" { fail problem("${upstream.name} needs a path, or git and a commit") }
             if !is_commit(upstream.commit) { fail problem("the commit of ${upstream.name} has to be a full 40-character hash") }
         }
         return
@@ -215,8 +215,8 @@ priv fn Config.finish(mut config: Config) fails { Problem } {
     for (field, value) in [("version", mc.version.clone()), ("codebook", mc.codebook.clone()), ("constants", mc.constants.clone()), ("decompiler", mc.decompiler.clone()), ("codebookArgs", std.text.join(mc.codebook_args, " ")), ("decompilerArgs", std.text.join(mc.decompiler_args, " "))] {
         if value == "" { fail problem("minecraft needs either mache, or $field") }
     }
-    if mc.patches.resources != "" || mc.patches.features != "" { fail problem("mache only has patches for sources, so only sources can be set in minecraft.patches") }
-    if config.roulette != "" { fail problem("there's no roulette for mache") }
+    if mc.patches.resources != "" || mc.patches.features != "" { fail problem("mache only supports minecraft.patches.sources") }
+    if config.roulette != "" { fail problem("mache doesn't support roulette") }
 }
 
 /// Whether any of the settings that only mache itself has are there.

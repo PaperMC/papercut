@@ -206,8 +206,8 @@ priv fn Roulette.pick(r: Roulette, selection: Selection, accept: bool) needs { M
         r.post("/patches/start", RoulettePaths { paths: patches.clone(), minecraft_version: r.name.clone() }) catch {
             Problem { message } => {
                 tries -= 1
-                if tries == 0 { fail problem("the patches couldn't be started: $message") }
-                say("The patches couldn't be started, so papercut tries again: $message")
+                if tries == 0 { fail problem("couldn't start the patches: $message") }
+                say("Couldn't start the patches, retrying: $message")
                 continue
             },
         }
@@ -238,7 +238,7 @@ priv fn Roulette.apply(r: Roulette, patches: [str]) needs { Machine } fails { Pr
         let bad = !(out.status is .Code(code) && code <= 1) || out.stderr.lines().any({ line => line.trim() != "" && !line.starts_with("Applied patch") && !line.starts_with("U ") })
         if bad {
             say("===============================================\n${without_end(out.stderr, "\n")}\n===============================================")
-            say("Something may have gone wrong with $patch. Check the messages above, and the state of ${r.checkout.dir}")
+            say("$patch may have failed. Check the output above and ${r.checkout.dir}")
         } else { say(without_end(out.stderr, "\n")) }
     }
     say("Work through the patches, then fix up, rebuild and run `./papercutw roulette finish${r.target}`. To give them back, run `./papercutw roulette cancel${r.target}`")
@@ -281,7 +281,7 @@ priv fn Roulette.push(r: Roulette) needs { Machine } fails { Problem } {
     let count = paths.len()
     let there: Vec<RoulettePatch> = r.get("/patches")?
     if there.len() > 0 { fail problem("${r.name} already has ${count_patches(there.len())} on ${r.url}. Run `./papercutw roulette clear${r.target}` first to replace them") }
-    say("This puts ${count_patches(count)} on ${r.url} as ${r.name}, for everyone")
+    say("This uploads ${count_patches(count)} to ${r.url} as ${r.name}, for everyone")
     let input = std.io.StdinLineReader.new(std.io.Options {})
     if !ask(mut input, "Push them?")? { fail problem("nothing was pushed") }
     r.post("/patches/init", RoulettePaths { paths, minecraft_version: r.name.clone() })?
@@ -299,7 +299,7 @@ priv fn Roulette.clear(r: Roulette) needs { Machine } fails { Problem } {
         if state == "done" { done += 1 }
         if state == "wip" { working += 1 }
     }
-    say("This removes ${r.name} from ${r.url}, for everyone, and can't be undone")
+    say("This deletes ${r.name} from ${r.url} for everyone. It can't be undone")
     say("It has ${count_patches(there.len())}: $done done, $working being worked on")
     say("Type ${r.name} to clear it")
     let input = std.io.StdinLineReader.new(std.io.Options {})
@@ -365,7 +365,7 @@ priv fn read_answer_line(mut input: std.io.StdinLineReader) -> str needs { std.s
         std.io.TooLong { .. } => fail problem("the answer is too long"),
         std.sys.IoError { kind, .. } => fail problem("can't read the answer: ${std.text.show(kind)}"),
     }
-    let .Some(answer) = line else { fail problem("nobody answered, so nothing was done") }
+    let .Some(answer) = line else { fail problem("no answer, nothing changed") }
     answer.trim()
 }
 

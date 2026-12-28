@@ -114,14 +114,14 @@ pub fn Config.java(config: Config) -> Java needs { Machine } fails { Problem } {
     for file in config.upstream_files {
         if !exists(file.output) { fail problem("Gradle needs ${file.output} to pick the JDK. Run `./papercutw apply single-files` first") }
     }
-    let .Some(gradlew) = find_up("gradlew")? else { fail problem("there's no gradlew here to ask for the project's JDK") }
+    let .Some(gradlew) = find_up("gradlew")? else { fail problem("no gradlew found, needed to look up the project's JDK") }
     say("Asking Gradle for the project's JDK")
     // Any task does. A cached configuration wouldn't write the file again.
     let help = script(gradlew, "-q --no-configuration-cache :help")
     // mache's build can run papercut too. Another version would wait for this one to finish.
     if (try std.sys.Process.self_path()) is .Ok(running) { help.env = .Some(with_variables([("PAPERCUT_BINARY", running)])) }
     let _ = run(help, "ask for the project's JDK")?
-    let .Some(java) = written_java()? else { fail problem("Gradle didn't write a JDK to $JDK_FILE. It may not have found one for the project's toolchain") }
+    let .Some(java) = written_java()? else { fail problem("Gradle found no JDK for the project's toolchain ($JDK_FILE is missing)") }
     java
 }
 

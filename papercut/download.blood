@@ -66,8 +66,8 @@ pub fn Store.fetch(store: Store, files: [Remote]) -> Vec<str> needs { Machine } 
                 let file = missing[at + i]
                 match answers[i] {
                     .Ok(answer) => {
-                        if answer.status != 200 { fail problem("${file.url} can't be downloaded: the server answered ${answer.status}") }
-                        if !file.matches(answer.body) { fail problem("${file.url} doesn't have the expected hash ${file.hash}") }
+                        if answer.status != 200 { fail problem("can't download ${file.url}: HTTP ${answer.status}") }
+                        if !file.matches(answer.body) { fail problem("wrong hash for ${file.url}, expected ${file.hash}") }
                         store.put(file, answer.body)?
                     },
                     .Err(e) => fail problem("the download failed: ${e.describe()}"),
@@ -89,7 +89,7 @@ priv fn request(url: str) -> http.ClientRequest {
 priv fn download(url: str) -> Option<Vec<u8>> needs { http.Client } fails { Problem } {
     let answer = http.Client.execute(request(url)) catch { e => fail problem("the download failed: ${e.describe()}") }
     if answer.status == 404 { return .None }
-    if answer.status != 200 { fail problem("$url can't be downloaded: the server answered ${answer.status}") }
+    if answer.status != 200 { fail problem("can't download $url: HTTP ${answer.status}") }
     .Some(answer.body)
 }
 

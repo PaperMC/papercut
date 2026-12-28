@@ -112,8 +112,8 @@ priv fn check_local(store: Store, locked: LockedArtifact) needs { Machine } fail
         let file = "${maven_local()?}/${artifact_path(locked.name)?}"
         if exists(file) {
             if store.keep(file)?.hash == locked.sha256 { return }
-            fail problem("$file isn't the ${locked.name} in papercut.lock. Releases don't change, so give your own build a -SNAPSHOT version")
+            fail problem("$file doesn't match ${locked.name} in papercut.lock. Use a -SNAPSHOT version for your own builds")
         }
-        if locked.url.starts_with("$MAVEN_LOCAL/") && !exists(store.path_of(locked.remote())) { fail problem("${locked.name} was locked from someone's local Maven repository, and it isn't in yours: $file") }
+        if locked.url.starts_with("$MAVEN_LOCAL/") && !exists(store.path_of(locked.remote())) { fail problem("${locked.name} was locked from mavenLocal, but it's missing there: $file") }
     }
 }

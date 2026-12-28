@@ -243,7 +243,7 @@ priv fn finished(store: Store, checkout: Checkout, base: Base) -> Step needs { M
         there.rejects = "$dir/.git/rejects"
         there.personal = false
         let files = there.apply_files(base, .None, diffpatch.Options {}, true)?
-        if files is .Rejected || (there.features != "" && !there.apply_features(base, .None, true)?) { fail problem("the patches of ${checkout.name} don't apply. That has to be fixed there first") }
+        if files is .Rejected || (there.features != "" && !there.apply_features(base, .None, true)?) { fail problem("${checkout.name}'s patches don't apply. Fix them in ${checkout.name} first") }
     }?
 }
 

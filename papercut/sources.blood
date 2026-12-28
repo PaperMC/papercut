@@ -11,7 +11,7 @@ priv fn jst(store: Store) -> str needs { Machine } fails { Problem } {
     if !exists(store.path_of(jar)) {
         say("Downloading ${leaf(JST_PATH)}")
         let found = find_path(store.repositories, JST_PATH)?
-        if !jar.matches(found.bytes) { fail problem("${found.url} doesn't have the expected hash $JST_HASH") }
+        if !jar.matches(found.bytes) { fail problem("wrong hash for ${found.url}, expected $JST_HASH") }
         store.put(jar, found.bytes)?
     }
     store.path_of(jar)
@@ -24,7 +24,7 @@ priv fn mache_sources(store: Store, recipe: Recipe, game: Vanilla, java: Java) -
         copy_files("${vanilla.dir}/java", "$dir/java", files_under("${vanilla.dir}/java")?)?
         // mache's patches were made from this exact source, so they have to match exactly.
         let done = apply_patches(recipe.patches, "$dir/java", "$dir/rejects", diffpatch.Options { mode: .Exact })?
-        if done.rejected > 0 { fail problem("${done.rejected} of mache's own patches don't fit the decompiled source") }
+        if done.rejected > 0 { fail problem("${done.rejected} hunks of mache's patches failed") }
     }?
 }
 
@@ -185,6 +185,6 @@ pub fn Imports.add(imports: Imports, store: Store, libraries: [Remote], to: str)
         unpack(jar, to) { file => pick.contains(file) }?
     }
     for want in asked {
-        if !found.contains(want.1) { fail problem("${want.1} isn't in the sources of ${want.0}. Its library has to be in patchedLibraries") }
+        if !found.contains(want.1) { fail problem("${want.1} not found in the sources of ${want.0} (check patchedLibraries)") }
     }
 }

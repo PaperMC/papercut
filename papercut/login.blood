@@ -85,7 +85,7 @@ priv fn split_url(url: str) -> (str, str) fails { Problem } {
 
 /// The folder for this machine's own state. It isn't in the store, because that can be shared.
 priv fn state_dir() -> str needs { std.sys.Env } fails { Problem } {
-    let .Some(dir) = std.sys.state_dir() else { fail problem("there's no place to keep logins. Set ${if std.os.windows() { "LOCALAPPDATA" } else { "HOME" }}") }
+    let .Some(dir) = std.sys.state_dir() else { fail problem("no home folder for logins. Set ${if std.os.windows() { "LOCALAPPDATA" } else { "HOME" }}") }
     "$dir/papercut"
 }
 
@@ -99,7 +99,7 @@ pub fn Login.token(login: Login, rejected: str) -> str needs { Machine } fails {
         if before is .Some(saved) {
             if saved.is_valid() && saved.access_token != rejected { return saved.access_token.clone() }
             if login.refresh(saved)? is .Some(fresh) && fresh.access_token != rejected { return fresh.access_token.clone() }
-            say("The saved login for ${login.resource} ran out")
+            say("Login for ${login.resource} expired")
         }
     }
     // Without the lock, because this waits for a person.
@@ -109,7 +109,7 @@ pub fn Login.token(login: Login, rejected: str) -> str needs { Machine } fails {
     // Another papercut may have logged in meanwhile.
     let now = login.load()
     if now != before && now is .Some(other) && other.is_valid() && other.access_token != rejected { return other.access_token.clone() }
-    if fresh.access_token == rejected { fail problem("${login.resource} doesn't accept the new login either") }
+    if fresh.access_token == rejected { fail problem("${login.resource} rejected the new login") }
     login.save(fresh)?
     fresh.access_token.clone()
 }
@@ -190,7 +190,7 @@ priv fn Login.ask_browser(login: Login) -> Credentials needs { Machine } fails {
         url = longer
     }
     say("Log in to ${login.resource} in your browser:\n$url")
-    if !open_browser(url) { say("The browser didn't open, so open that URL yourself") }
+    if !open_browser(url) { say("Couldn't open the browser, open the URL yourself") }
 
     let code = wait_for_code(listener, state)?
     let answer = login.ask_token([("grant_type", "authorization_code"), ("client_id", client.clone()), ("code", code), ("redirect_uri", redirect), ("code_verifier", verifier)])?
@@ -245,7 +245,7 @@ priv fn wait_for_code(listener: std.os.Fd, state: str) -> str needs { std.sys.Ne
     match found {
         .Some(.Code(code)) => code,
         .Some(.Refused(message)) => fail problem(message),
-        .None => fail problem("nobody logged in within $LOGIN_MINUTES minutes"),
+        .None => fail problem("login timed out after $LOGIN_MINUTES minutes"),
     }
 }
 
@@ -288,7 +288,7 @@ priv fn send_once(request: http.ClientRequest) -> http.ClientResponse needs { ht
 
 priv fn read_answer<T: std.Json>(answer: http.ClientResponse) -> T fails { Problem } {
     let text = accepted_text(answer)?
-    std.json.decode<T>(text) catch { e => fail problem("${answer.url} answered something papercut doesn't understand: ${e.format()}") }
+    std.json.decode<T>(text) catch { e => fail problem("unexpected answer from ${answer.url}: ${e.format()}") }
 }
 
 /// The text of an answer that isn't an error.

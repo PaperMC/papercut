@@ -336,7 +336,7 @@ pub fn Checkout.rebuild_features(c: Checkout) needs { Machine } fails { Problem 
     c.check_ready()?
     let halfway = "${c.dir}/.git/rebase-apply/next"
     if exists(halfway) {
-        say("${c.name}: in the middle of a git am, so only the patches applied so far are rebuilt")
+        say("${c.name}: git am in progress, rebuilding only the patches applied so far")
         let at = read_text(halfway)?.trim()
         let next = std.num.parse_u64(at) catch { _ => fail problem("can't read how far git am got in ${c.dir}") }
         // Git counts from the first patch it was given. The patches that were kept come before that.
@@ -382,26 +382,26 @@ priv fn is_real_change(line: str) -> bool {
 
 /// Fails if papercut hasn't made this source folder yet. `maker` is the command that does.
 priv fn check_sources(dir: str, maker: str) needs { std.sys.Fs } fails { Problem } {
-    if !exists("$dir/.git") { fail problem("there are no sources in $dir yet. Run `./papercutw $maker` first") }
+    if !exists("$dir/.git") { fail problem("no sources in $dir. Run `./papercutw $maker` first") }
 }
 
 pub fn Checkout.check_ready(c: Checkout) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
     check_sources(c.dir, "apply")?
     // Until then, only some of the commits are there. The second one is what older kinds of rebase leave.
     if exists("${c.dir}/.git/rebase-merge") || exists("${c.dir}/.git/rebase-apply/rebasing") { fail problem("there's an unfinished rebase in ${c.dir}. Finish it with `git rebase --continue`, or drop it with `git rebase --abort`") }
-    if git(c.dir, ["status", "--porcelain"])? != "" { say("${c.name}: uncommitted changes in ${c.dir} aren't included") }
+    if git(c.dir, ["status", "--porcelain"])? != "" { say("${c.name}: skipping uncommitted changes in ${c.dir}") }
 }
 
 /// Moves uncommitted changes into the `file` commit, below the feature patches.
 pub fn Checkout.fixup(c: Checkout) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     check_sources(c.dir, "apply")?
-    if git(c.dir, ["status", "--porcelain"])? == "" { fail problem("there are no changes to fix up in ${c.dir}") }
+    if git(c.dir, ["status", "--porcelain"])? == "" { fail problem("nothing to fix up in ${c.dir}") }
     let _ = run(c.command(["add", "."]), "add the changes")?
     let _ = run(c.command(["commit", "-q", "--fixup", "file"]), "commit the changes")?
     let rebase = c.command(["rebase", "-q", "-i", "--autosquash", "base"])
     rebase.env = .Some(with_variables([("GIT_SEQUENCE_EDITOR", ":")]))
     let _ = run(rebase, "rebase the changes")?
-    say("${c.name}: moved the changes into the file patches. Run `./papercutw rebuild` to save them")
+    say("${c.name}: changes added to the file patches. Run `./papercutw rebuild` to save them")
 }
 
 /// Installs a hook that moves the `file` tag along when a rebase rewrites its commit.

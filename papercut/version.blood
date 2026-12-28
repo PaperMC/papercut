@@ -32,5 +32,5 @@ pub fn Uses.check(ours: Uses, upstream: str, folder: str) needs { std.sys.Fs, st
     if theirs == ours.papercut { return }
     let difference = "${ours.name} uses papercut ${ours.papercut}, but $upstream uses $theirs"
     if !ours.allow_different { fail problem("$difference. Run `./papercutw wrapper $theirs`, or set allowDifferentPapercut in upstream, which is unsupported") }
-    say("$difference. That's unsupported")
+    say("$difference (unsupported)")
 }

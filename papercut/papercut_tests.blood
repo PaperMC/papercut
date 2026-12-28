@@ -54,7 +54,7 @@ test "a project on top of mache" {
         assert parse(updating)?.updating_from == "abc"
         assert parse(FORK.replace("'name': 'z'", "'name': 'z', 'updatingFrom': 'abc'"))?.updating_from == "abc"
         assert all_tasks(parse(MINIMAL)?) == [Task.Sources]
-        assert result(MINIMAL.replace("{ 'sources': 'patches' }", "'patches'")).contains("only has patches for sources")
+        assert result(MINIMAL.replace("{ 'sources': 'patches' }", "'patches'")).contains("only supports minecraft.patches.sources")
         assert all_tasks(parse(separate)?) == [Task.Sources]
         assert parse(MINIMAL.replace("'name': 'x'", "'name': 'x', 'updatingFrom': 'abc'"))?.updating_from == "abc"
     }
@@ -202,8 +202,8 @@ test "config mistakes are explained" {
         assert result(PROJECT.replace("'side': 'server', ", "")).contains("minecraft.side")
         let local = FORK.replace("'git': 'https://example.com/y.git', 'commit': '0123456789abcdef0123456789abcdef01234567'", "'path': '../y'")
         assert result(local) == "z  "
-        assert result(local.replace("'path': '../y'", "'path': '../y', 'git': 'x'")).contains("either a path")
-        assert result(local.replace(", 'path': '../y'", "")).contains("needs git")
+        assert result(local.replace("'path': '../y'", "'path': '../y', 'git': 'x'")).contains("both a path and git")
+        assert result(local.replace(", 'path': '../y'", "")).contains("needs a path")
     }
 }
 
@@ -259,9 +259,9 @@ test "artifact paths" {
 
 test "repositories" {
     provide { std.sys.Clock.Live, std.sys.Env.Empty } {
-        assert result(MINIMAL.replace(", 'downloads': { 'repositories': ['https://r'] }", "")).contains("has to list")
+        assert result(MINIMAL.replace(", 'downloads': { 'repositories': ['https://r'] }", "")).contains("is empty")
         assert result(MINIMAL.replace("['https://r']", "['http://a']")).contains("https://")
-        assert result(MINIMAL.replace("['https://r']", "[]")).contains("has to list")
+        assert result(MINIMAL.replace("['https://r']", "[]")).contains("is empty")
         assert parse(MINIMAL.replace("['https://r']", "['mavenLocal', 'https://a']"))?.downloads.repositories[0] == MAVEN_LOCAL
         assert parse(PROJECT.replace("'mache': 'a:mache:1'", "'mache': { 'path': '../mache' }"))?.minecraft.mache is .Some(.Folder("../mache"))
         assert result(PROJECT.replace("'mache': 'a:mache:1'", "'mache': { 'paht': '../mache' }")).contains("paht")
@@ -365,7 +365,7 @@ test "downloads from a mirror" {
         }
         assert [sent.url.clone() for sent in http.ClientStubCtrl.requests()] == ["https://m.com/a/x", "https://b.com/y", "https://m.com/a/x"]
     }
-    assert user.explain("https://a.com/x can't be downloaded").contains("https://m.com/a")
+    assert user.explain("can't download https://a.com/x").contains("https://m.com/a")
     assert user.explain("no") == "no"
 }
 
@@ -486,7 +486,7 @@ test "every patch set has its own roulette list" {
         let fork = parse(FORK.replace("'name': 'z'", "'name': 'z', 'roulette': '$mine'"))?
         assert [fork.list_name(task, "26.3") for task in fork.roulettes()] == ["z-26.3", "z-y-api-26.3"]
         assert result(PROJECT.replace("'name': 'y'", "'name': 'y', 'roulette': 'http://r.example'")).contains("https URL")
-        assert result(MINIMAL.replace("'name': 'x'", "'name': 'x', 'roulette': '$mine'")).contains("no roulette")
+        assert result(MINIMAL.replace("'name': 'x'", "'name': 'x', 'roulette': '$mine'")).contains("doesn't support roulette")
     }
     for bad in ["/etc/x", "a/../../x", "a\\x", "c:x", ""] { assert (try check_patch_path(bad)) is .Err(_) }
     check_patch_path("net/minecraft/A.java.patch")?
