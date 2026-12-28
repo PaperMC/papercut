@@ -2,7 +2,7 @@ namespace papercut
 
 priv fn command(program: str, args: Vec<str>) -> std.sys.Command { std.sys.Command { args: args.clone(), ..std.sys.command(program) } }
 
-/// Runs a program and returns what it printed. A failure shows the end of its output.
+/// Runs a program and returns what it printed.
 priv fn run(command: std.sys.Command, what: str) -> str needs { std.sys.Process } fails { Problem } {
     let out = start_and_wait(command)?
     if out.status is .Code(0) { return out.stdout }
@@ -22,20 +22,18 @@ priv fn run_bytes(command: std.sys.Command, what: str) -> Vec<u8> needs { std.sy
     fail failed_run(what, std.text.from_utf8_lossy(out.stderr))
 }
 
-priv fn failed_run(what: str, printed: str) -> Problem {
-    let lines = printed.trim().lines()
-    let from = if lines.len() > 30 { lines.len() - 30 } else { 0 }
-    problem("failed to $what:\n${std.text.join(lines.slice(from, lines.len()), "\n")}")
-}
+/// Shows all of `printed`, because the cause can be its first line.
+priv fn failed_run(what: str, printed: str) -> Problem { problem("failed to $what:\n${printed.trim()}") }
 
-/// Runs a Java tool. If it fails, everything it printed goes to `NAME.log` in the store's `logs`.
-pub fn Store.run_tool(store: Store, java: Java, args: Vec<str>, name: str, what: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
-    let out = start_and_wait(command(java.program, args))?
+/// Like [[run]], for a program that prints a lot. A failure shows the end, and saves everything to `log`.
+priv fn run_logged(command: std.sys.Command, log: str, what: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let out = start_and_wait(command)?
     if out.status is .Code(0) { return }
-    let log = "${store.root}/logs/$name.log"
-    write_file(log, std.bytes.of_str("${out.stdout}${out.stderr}"))?
-    let printed = if out.stderr.trim() == "" { out.stdout } else { out.stderr }
-    fail problem("${failed_run(what, printed).message}\nFull log: $log")
+    let printed = "${out.stdout}${out.stderr}"
+    write_file(log, std.bytes.of_str(printed))?
+    let lines = printed.trim().lines()
+    let end = lines.slice(std.num.max(lines.len(), 30) - 30, lines.len())
+    fail failed_run(what, "${std.text.join(end, "\n")}\nFull log: $log")
 }
 
 /// This process's variables, with some changed.

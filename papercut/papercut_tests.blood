@@ -587,10 +587,22 @@ test "problems say where to look" {
         assert said.contains("patchedLibraries):\n  lib/Gone.java") && !said.contains("there.java")
 
         // Any program that fails and prints something does.
-        let store = Store { root: root.clone() }
-        let failed = try store.run_tool(Java { program: "git", version: "" }, ["no-such-command"], "tool", "try it")
-        assert failed is .Err(e) && e.message.contains("$root/logs/tool.log")
+        let failed = try run_logged(command("git", ["no-such-command"]), "$root/logs/tool.log", "try it")
+        assert failed is .Err(e) && e.message.contains("Full log: $root/logs/tool.log")
         assert read_text("$root/logs/tool.log")?.contains("no-such-command")
+
+        // The cause can be the first of many lines.
+        let lines = std.text.join(["line $n" for n in 1..=69], "\n")
+        write_file("$root/lines", std.bytes.of_str(lines))?
+        let long = try run(command("git", ["-c", "alias.x=!cat '$root/lines' >&2; false", "x"]), "try it")
+        assert long is .Err(e) && e.message == "failed to try it:\n$lines"
+
+        let mc = parse(MINIMAL)?.minecraft
+        mc.access_transformers = "$root/x.at"
+        write_file(mc.access_transformers, std.bytes.of_str("# Only a comment\n\n"))?
+        assert access_transformers(mc)? == ""
+        write_file(mc.access_transformers, std.bytes.of_str("# A comment\n\npublic a.B c\n"))?
+        assert access_transformers(mc)?.lines()[2] == "public a.B c"
     }
 }
 
