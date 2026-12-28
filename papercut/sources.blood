@@ -99,23 +99,12 @@ pub fn World.transform(world: World, transformers: [Transformers], from: str, to
 }
 
 priv fn base_resources(store: Store, game: Vanilla) -> Step needs { Machine } fails { Problem } {
-    let vanilla = resources(store, game, true)?
-    store.step("resource-base", ["2", vanilla.key.clone()]) { dir =>
+    store.step("resource-base", ["3", game.key.clone()]) { dir =>
         new_repository(dir)?
-        let files = files_under(vanilla.dir)?
-        copy_files(vanilla.dir, dir, files)?
-        let _ = map_each(files, 8) { file => try end_line("$dir/$file") }?
+        // Mojang's JSON files don't end with a newline, which makes patches hard to read.
+        unpack_with(open_jar(game.jar)?, dir, true) { path => is_resource(path, true) }?
         commit_as(dir, "Vanilla", "Vanilla")?
     }?
-}
-
-/// Adds the newline that Mojang's JSON files lack at the end, so patches stay readable. Binary files
-/// are left alone.
-priv fn end_line(path: str) needs { std.sys.Fs } fails { Problem } {
-    let bytes = read_bytes(path)?
-    if bytes.len() == 0 || bytes[bytes.len() - 1] == '\n' || path.ends_with(".nbt") { return }
-    let text = std.text.from_utf8(bytes) catch { Malformed { .. } => return }
-    write_file(path, std.bytes.of_str("$text\n"))?
 }
 
 /// Access transformers, and the file they come from.

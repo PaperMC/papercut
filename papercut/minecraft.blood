@@ -228,8 +228,8 @@ priv fn is_resource(path: str, meta: bool) -> bool {
     meta && !path.ends_with(".SF") && !path.ends_with(".RSA")
 }
 
-priv fn resources(store: Store, game: Vanilla, meta: bool) -> Step needs { Machine } fails { Problem } {
-    store.step("resources", [if meta { "3 with META-INF" } else { "1" }, game.key.clone()]) { dir =>
-        unpack(open_jar(game.jar)?, dir) { path => is_resource(path, meta) }?
+priv fn resources(store: Store, game: Vanilla) -> Step needs { Machine } fails { Problem } {
+    store.step("resources", ["1", game.key.clone()]) { dir =>
+        unpack(open_jar(game.jar)?, dir) { path => is_resource(path, false) }?
     }?
 }

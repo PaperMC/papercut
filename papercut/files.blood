@@ -138,6 +138,12 @@ priv fn jar_text(jar: zip.Archive, name: str) -> str fails { Problem } {
 
 /// Unpacks the jar entries `keep` picks, by their path in the jar.
 priv fn unpack(jar: zip.Archive, to: str, keep: (str) -> bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    unpack_with(jar, to, false, keep)?
+}
+
+/// Like [[unpack]]. `newlines` also ends every text file with one. Doing that later would write the files
+/// twice, which is slow on Windows.
+priv fn unpack_with(jar: zip.Archive, to: str, newlines: bool, keep: (str) -> bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     let picked: Vec<u64> = []
     let folders: Set<str> = Set.new()
     let entries = jar.entries()
@@ -149,7 +155,16 @@ priv fn unpack(jar: zip.Archive, to: str, keep: (str) -> bool) needs { std.sys.F
         picked.push(i)
     }
     for folder in folders.items_view() { make_dir(folder)? }
-    let _ = map_each(picked, 8) { i => try unpack_one(jar, i, to) }?
+    let _ = map_each(picked, 8) { i => try {
+        let path = jar.entries()[i].path
+        let bytes = jar.bytes_at(i, JAR_LIMITS) catch { e => fail problem("can't unpack $path: ${std.text.show(e)}") }
+        if newlines && is_text(path, bytes) && bytes[bytes.len() - 1] != '\n' { bytes.push('\n') }
+        put_file("$to/$path", bytes)?
+    } }?
+}
+
+priv fn is_text(path: str, bytes: [u8]) -> bool {
+    bytes.len() > 0 && !path.ends_with(".nbt") && (try std.bytes.validate_utf8(bytes)) is .Ok(_)
 }
 
 /// Whether a path in a jar, which always uses /, can't lead out of the folder it's unpacked to. On Windows
@@ -157,12 +172,6 @@ priv fn unpack(jar: zip.Archive, to: str, keep: (str) -> bool) needs { std.sys.F
 priv fn stays_inside(flavor: std.path.PathFlavor, path: str) -> bool {
     if path.starts_with("/") || path.split("/").contains("..") { return false }
     flavor is .Posix || !path.contains("\\") && !path.contains(":")
-}
-
-priv fn unpack_one(jar: zip.Archive, i: u64, to: str) needs { std.sys.Fs } fails { Problem } {
-    let path = jar.entries()[i].path
-    let bytes = jar.bytes_at(i, JAR_LIMITS) catch { e => fail problem("can't unpack $path: ${std.text.show(e)}") }
-    put_file("$to/$path", bytes)?
 }
 
 /// Adds files to a jar, compressing them in parallel.

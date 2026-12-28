@@ -48,7 +48,7 @@ priv fn apply_project(config: Config, request: Request) -> u8 needs { Machine } 
         file_plan(config, request.targets, "--fuzzy", { task => task is .Sources || task is .DirFiles(_) || task is .SingleFiles })?
     } else { plan(config, request.targets)? }
     let world = open_own(config, request)?
-    if is_mache(config) { copy_resources(resources(world.store, world.game, false)?.dir, "${config.minecraft.output}/resources")? }
+    if is_mache(config) { copy_resources(resources(world.store, world.game)?.dir, "${config.minecraft.output}/resources")? }
     // The feature patch task whose folder is already at the right commit, because its file patches were just applied.
     let ready: Option<Task> = .None
     for task in tasks {
