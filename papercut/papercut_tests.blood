@@ -627,6 +627,10 @@ test "Windows line endings aren't changes" {
         repository_with(root, [("a.java", "1\n2\n")])?
         let _ = git(root, ["config", "core.autocrlf", "true"])?
         let c = Checkout { name: "x", dir: root.clone(), patches: "", features: "", rejects: "", git_patches: false }
+        remove("$root/a.java")?
+        let _ = run(c.command(["checkout", "-q", "a.java"]), "write the file")?
+        assert read_text("$root/a.java")? == "1\r\n2\r\n"
+        // The same again, only newer, so Git has to compare the contents.
         write_file("$root/a.java", std.bytes.of_str("1\r\n2\r\n"))?
         assert c.status(["--porcelain"])? == ""
         write_file("$root/a.java", std.bytes.of_str("1\r\n3\r\n"))?
