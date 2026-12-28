@@ -17,14 +17,13 @@ priv fn jst(store: Store) -> str needs { Machine } fails { Problem } {
     store.path_of(jar)
 }
 
-/// Minecraft's sources with mache's patches applied, in a `java` folder.
+/// Minecraft's sources with mache's patches applied, in a `sources.jar`.
 priv fn mache_sources(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> Step needs { Machine } fails { Problem } {
     let vanilla = decompile(store, recipe, game, java)?
-    store.step("mache-sources", ["1", vanilla.key.clone(), recipe.key.clone()]) { dir =>
-        copy_files("${vanilla.dir}/java", "$dir/java", files_under("${vanilla.dir}/java")?)?
-        // mache's patches were made from this exact source, so they have to match exactly.
-        let done = apply_patches(recipe.patches, "$dir/java", "$dir/rejects", diffpatch.Options { mode: .Exact })?
-        if done.rejected > 0 { fail problem("mache's patches: ${done.failures("file not found", "")}") }
+    store.step("mache-sources", ["2", vanilla.key.clone(), recipe.key.clone()]) { dir =>
+        let jar = open_jar("${vanilla.dir}/sources.jar")?
+        patch_jar(mut jar, recipe.patches, "mache's patches")?
+        put_file("$dir/sources.jar", jar.to_bytes())?
     }?
 }
 
@@ -38,7 +37,7 @@ priv fn base_sources(world: World) -> Step needs { Machine } fails { Problem } {
     if is_mache(config) {
         return store.step("sources", ["1 mache", vanilla.key.clone()]) { dir =>
             new_repository(dir)?
-            copy_files("${vanilla.dir}/java", dir, files_under("${vanilla.dir}/java")?)?
+            unpack(open_jar("${vanilla.dir}/sources.jar")?, dir) { path => path.ends_with(".java") }?
             commit_as(dir, "Vanilla", "Vanilla")?
         }?
     }
@@ -46,25 +45,28 @@ priv fn base_sources(world: World) -> Step needs { Machine } fails { Problem } {
     let transformers = access_transformers(mc)?
     let access = Step { dir: mache.dir.clone(), key: mache.key.clone() }
     if transformers.len() > 0 {
-        access = store.step("access", ["2", mache.key.clone(), world.transform_key(transformers)?]) { dir =>
-            world.transform(transformers, "${mache.dir}/java", "$dir/java", "$dir/transformers")?
+        access = store.step("access", ["3", mache.key.clone(), world.transform_key(transformers)?]) { dir =>
+            world.transform(transformers, "ARCHIVE", "${mache.dir}/sources.jar", "$dir/sources.jar", "$dir/transformers")?
         }?
     }
 
     let libraries = world.chain[0].libraries
-    let imports = find_imports(mc, "${access.dir}/java")?
+    let last = open_jar("${access.dir}/sources.jar")?
+    let imports = find_imports(mc) { file => last.find(file) is .Some(_) }?
 
     let inputs: Vec<str> = ["1", config.name.clone(), access.key.clone(), imports.asked.clone(), std.text.join(imports.patched, "\n")]
     for library in libraries { inputs.push(library.hash.clone()) }
     store.step("sources", inputs) { dir =>
         say("Preparing the Minecraft sources")
         new_repository(dir)?
+        let old = zip.Archive.new()
         for (from, author, message) in [(vanilla.dir.clone(), "Vanilla", "Vanilla"), (mache.dir.clone(), "Mache", "Mache"), (access.dir.clone(), "ATs", "${config.name} ATs")] {
-            // Most files are the same in all three. Git doesn't have to read the ones that aren't copied again.
-            let files = files_under("$from/java")?
-            let same = map_each(files, 32) { file => try same_file("$from/java/$file", "$dir/$file") }?
-            copy_files("$from/java", dir, [files[i].clone() for i in 0..files.len() if !same[i]])?
+            // Most files are the same in all three, and only the others are written again.
+            let new = open_jar("$from/sources.jar")?
+            let changed = changed_sources(old, new)?
+            unpack(new, dir) { file => changed.contains(file) }?
             commit_as(dir, author, message)?
+            old = move new
         }
         imports.add(store, libraries, dir)?
         commit_as(dir, "Imports", "${config.name} Imports")?
@@ -79,11 +81,11 @@ pub fn World.transform_key(world: World, transformers: [Transformers]) -> str ne
     sha256_hex(std.bytes.of_str(all))
 }
 
-/// Applies access transformers to the sources in `from`. The ones in patches first go to files in `temp`.
-pub fn World.transform(world: World, transformers: [Transformers], from: str, to: str, temp: str) needs { Machine } fails { Problem } {
+/// Applies access transformers to the sources in `from`, which JST calls a `FOLDER` or an `ARCHIVE`. The ones in patches first go to files in `temp`.
+pub fn World.transform(world: World, transformers: [Transformers], format: str, from: str, to: str, temp: str) needs { Machine } fails { Problem } {
     say("Applying access transformers")
     let tool = jst(world.store)?
-    let args: Vec<str> = ["-Xmx1G", "-jar", tool, "--in-format=FOLDER", "--out-format=FOLDER", "--hidden-prefix=.git",
+    let args: Vec<str> = ["-Xmx1G", "-jar", tool, "--in-format=$format", "--out-format=$format", "--hidden-prefix=.git",
         "--enable-accesstransformers", "--access-transformer-inherit-method=true", "--access-transformer-validation=ERROR"]
     for one in transformers {
         let file = if one.in_patch { "$temp/${leaf(one.from)}" } else { one.from.clone() }
@@ -152,10 +154,10 @@ priv fn patched_files(mc: Minecraft) -> Vec<str> needs { std.sys.Fs } fails { Pr
 /// has the files that patches change and Minecraft doesn't have.
 pub struct Imports { asked: str, patched: Vec<str> }
 
-priv fn find_imports(mc: Minecraft, sources: str) -> Imports needs { std.sys.Fs } fails { Problem } {
+priv fn find_imports(mc: Minecraft, has: (str) -> bool) -> Imports needs { std.sys.Fs } fails { Problem } {
     Imports {
         asked: if mc.imports == "" { "" } else { read_text(mc.imports)? },
-        patched: [file.clone() for file in patched_files(mc)? if !exists("$sources/$file")],
+        patched: [file.clone() for file in patched_files(mc)? if !has(file)],
     }
 }
 

@@ -28,12 +28,19 @@ priv fn apply_one(job: Job) -> Applied needs { std.sys.Fs } fails { Problem } {
     let text = read_text(job.patch)?
     let there = exists(job.source)
     let old = if there { read_text(job.source)? } else { "" }
-    let done = diffpatch.patch_text(old, text, job.options) catch { e => fail problem("${job.patch}:${e.line}: ${e.message}") }
+    let done = patch_text(job.patch, old, text, job.options)?
     if there || done.creates {
         if done.deletes && done.rejects is .None { remove(job.source)? } else { write_file(job.source, done.text)? }
     }
     if job.reject != "" && done.rejects is .Some(rejects) { write_file(job.reject, rejects)? }
+    count_hunks(job.file, there, done)
+}
 
+priv fn patch_text(from: str, old: str, patch: str, options: diffpatch.Options) -> diffpatch.Patched fails { Problem } {
+    diffpatch.patch_text(old, patch, options) catch { e => fail problem("$from:${e.line}: ${e.message}") }
+}
+
+priv fn count_hunks(file: str, there: bool, done: diffpatch.Patched) -> Applied {
     let count = Applied {}
     for outcome in done.outcomes {
         match outcome {
@@ -43,7 +50,7 @@ priv fn apply_one(job: Job) -> Applied needs { std.sys.Fs } fails { Problem } {
             .Access | .Fuzzy { .. } => { count.fuzzy += 1 },
         }
     }
-    if count.rejected > 0 { count.failed.push(Failed { file: job.file.clone(), exists: there, rejected: count.rejected, hunks: count.hunks() }) }
+    if count.rejected > 0 { count.failed.push(Failed { file: file.clone(), exists: there, rejected: count.rejected, hunks: count.hunks() }) }
     count
 }
 
@@ -57,23 +64,46 @@ priv fn apply_patches(patches: str, sources: str, rejects: str, options: diffpat
         jobs.push(Job { file: source.clone(), patch: "$patches/$file", source: "$sources/$source", reject: if rejects == "" { "" } else { "$rejects/$file.rej" }, options })
     }
     let total = Applied {}
-    for one in move map_each(jobs, 4, { job => try apply_one(job) })? {
-        total.exact += one.exact
-        total.moved += one.moved
-        total.fuzzy += one.fuzzy
-        total.rejected += one.rejected
-        total.failed.append_cloned(one.failed)
-    }
+    for one in move map_each(jobs, 4, { job => try apply_one(job) })? { total.add(one) }
     total
 }
 
-priv struct Pair { file: str, old: str, new: str }
+priv fn Applied.add(mut total: Applied, one: Applied) {
+    total.exact += one.exact
+    total.moved += one.moved
+    total.fuzzy += one.fuzzy
+    total.rejected += one.rejected
+    total.failed.append_cloned(one.failed)
+}
 
-/// The patch for one file, or nothing when both sides are the same.
-priv fn diff_one(p: Pair) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Problem } {
-    let old: Option<str> = if exists(p.old) { .Some(read_text(p.old)?) } else { .None }
-    let new: Option<str> = if exists(p.new) { .Some(read_text(p.new)?) } else { .None }
-    diff_file(p.file, old, new, .Full)
+/// What a patch makes of a file in a jar. Without an entry, it deletes the file.
+priv struct PatchedEntry { file: str, count: Applied, entry: Option<zip.Entry> }
+
+/// Applies a folder of file patches to the files in a jar. They have to match exactly, so `what` names
+/// the patches in the message when some don't.
+priv fn patch_jar(mut jar: zip.Archive, patches: str, what: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let total = Applied {}
+    for one in move patched_entries(jar, patches)? {
+        total.add(one.count)
+        if one.count.rejected > 0 { continue }
+        if one.entry is .Some(entry) {
+            jar.put_entry(entry.clone()) catch { e => fail problem("can't add ${one.file} to the jar: ${std.text.show(e)}") }
+        } else { let _ = jar.remove(one.file) }
+    }
+    if total.rejected > 0 { fail problem("$what: ${total.failures("file not found", "")}") }
+}
+
+priv fn patched_entries(jar: zip.Archive, patches: str) -> Vec<PatchedEntry> needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let files = [file.clone() for file in files_under(patches)? if file.ends_with(".patch")]
+    map_each(files, 4) { file => try patch_entry(jar, "$patches/$file", without_end(file, ".patch")) }?
+}
+
+priv fn patch_entry(jar: zip.Archive, patch: str, file: str) -> PatchedEntry needs { std.sys.Fs } fails { Problem } {
+    let there = jar.find(file) is .Some(_)
+    let old = if there { jar_text(jar, file)? } else { "" }
+    let done = patch_text(patch, old, read_text(patch)?, diffpatch.Options { mode: .Exact })?
+    let entry: Option<zip.Entry> = if done.deletes { .None } else { .Some(compress(file, done.text)?) }
+    PatchedEntry { file: file.clone(), count: count_hunks(file, there, done), entry }
 }
 
 /// The patch between two versions of a file, either of which can be missing.

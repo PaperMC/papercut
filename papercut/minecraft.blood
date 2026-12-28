@@ -196,10 +196,11 @@ priv fn run_codebook(store: Store, recipe: Recipe, game: Vanilla, java: Java) ->
     }?
 }
 
-/// Runs codebook and decompiles Minecraft. The result has every source file in a `java` folder.
+/// Runs codebook and decompiles Minecraft. The result is a `sources.jar`, because writing thousands of
+/// small files is slow on Windows.
 priv fn decompile(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> Step needs { Machine } fails { Problem } {
     let decompiler = recipe.decompiler
-    let source_inputs: Vec<str> = ["1", decompiler.hash.clone(), java.version.clone()]
+    let source_inputs: Vec<str> = ["2", decompiler.hash.clone(), java.version.clone()]
     source_inputs.append_cloned(recipe.decompiler_args)
     // What the first step will make is known from its inputs, so a finished result needs neither.
     source_inputs.append_move(codebook_inputs(recipe, game, java))
@@ -214,8 +215,6 @@ priv fn decompile(store: Store, recipe: Recipe, game: Vanilla, java: Java) -> St
         args.append_cloned(recipe.decompiler_args)
         args.append_move(["-cfg", "$dir/settings.txt", "${named.dir}/named.jar", "$dir/sources.jar"])
         run_logged(command(java.program, args), "${store.root}/logs/decompiler.log", "decompile")?
-        unpack(open_jar("$dir/sources.jar")?, "$dir/java") { path => path.ends_with(".java") }?
-        remove("$dir/sources.jar")?
         remove("$dir/settings.txt")?
     }?
 }

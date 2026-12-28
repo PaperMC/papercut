@@ -50,20 +50,20 @@ priv fn dev_server(store: Store, move files: DevFiles) -> str needs { Machine } 
     }
     let game = vanilla_server(store, files.minecraft, minecraft)?
     let vanilla_sources = mache_sources(store, recipe, game, java)?
-    let done = store.step("dev-server", ["1", unpacked.key.clone(), classes.key.clone(), vanilla_sources.key.clone()]) { dir =>
+    let done = store.step("dev-server", ["2", unpacked.key.clone(), classes.key.clone(), vanilla_sources.key.clone()]) { dir =>
         say("Applying the dev bundle's patches")
-        let work = "$dir/java"
-        copy_files("${vanilla_sources.dir}/java", work, files_under("${vanilla_sources.dir}/java")?)?
+        let sources = open_jar("${vanilla_sources.dir}/sources.jar")?
         let patches = "${unpacked.dir}/$BUNDLE_PATCHES"
-        let result = apply_patches(patches, work, "", diffpatch.Options { mode: .Exact })?
-        if result.rejected > 0 { fail problem("the dev bundle's patches: ${result.failures("file not found", "")}") }
-        let new_files = [file.clone() for file in files_under(patches)? if !file.ends_with(".patch")]
-        copy_files(patches, work, new_files)?
-        // This keeps the jar's compressed entries, so only the sources have to be compressed.
+        patch_jar(mut sources, patches, "the dev bundle's patches")?
+        // The files in both jars stay compressed.
         let jar = open_jar("${classes.dir}/server.jar")?
-        add_files(mut jar, work, files_under(work)?)?
+        for entry in move sources.into_entries() {
+            let path = entry.path.clone()
+            if !path.ends_with(".java") { continue }
+            jar.put_entry(move entry) catch { e => fail problem("can't add $path to the jar: ${std.text.show(e)}") }
+        }
+        add_files(mut jar, patches, [file.clone() for file in files_under(patches)? if !file.ends_with(".patch")])?
         put_file("$dir/server.jar", jar.to_bytes())?
-        remove(work)?
     }?
     "${done.dir}/server.jar"
 }

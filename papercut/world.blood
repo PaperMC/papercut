@@ -253,7 +253,7 @@ priv fn fork_sources(world: World, i: u64) -> Step needs { Machine } fails { Pro
     let mc = config.minecraft
     let upstream = finished(world.store, source_checkout(world.chain[i - 1].config), source_base(world, i - 1)?)?
     let transformers = access_transformers(mc)?
-    let imports = find_imports(mc, upstream.dir)?
+    let imports = find_imports(mc) { file => exists("${upstream.dir}/$file") }?
 
     let inputs: Vec<str> = ["1", config.name.clone(), upstream.key.clone(), imports.asked.clone(), std.text.join(imports.patched, "\n")]
     if transformers.len() > 0 { inputs.push(world.transform_key(transformers)?) }
@@ -262,7 +262,7 @@ priv fn fork_sources(world: World, i: u64) -> Step needs { Machine } fails { Pro
         say("Preparing the Minecraft sources for ${config.name}")
         let _ = git(dir, ["clone", "-q", upstream.dir.clone(), dir.clone()])?
         if transformers.len() > 0 {
-            world.transform(transformers, upstream.dir, dir, "$dir/.git/transformers")?
+            world.transform(transformers, "FOLDER", upstream.dir, dir, "$dir/.git/transformers")?
             commit_as(dir, "ATs", "${config.name} ATs")?
         }
         imports.add(world.store, world.chain[i].libraries, dir)?

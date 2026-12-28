@@ -107,9 +107,6 @@ priv fn copy_files(from: str, to: str, files: [str]) needs { std.sys.Fs, std.tas
     let _ = map_each(files, 8) { file => try copy_file("$from/$file", "$to/$file") }?
 }
 
-/// Whether both exist and have the same content.
-priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { Problem } { exists(b) && read_bytes(a)? == read_bytes(b)? }
-
 priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Problem } {
     let _ = std.sys.Fs.copy_file(from, to) catch { e => fail problem("can't copy $from to $to: ${reason(e)}") }
 }
@@ -161,6 +158,23 @@ priv fn unpack_with(jar: zip.Archive, to: str, newlines: bool, keep: (str) -> bo
         if newlines && is_text(path, bytes) && bytes[bytes.len() - 1] != '\n' { bytes.push('\n') }
         put_file("$to/$path", bytes)?
     } }?
+}
+
+/// The source files in `new` that `old` doesn't have, or has with other contents.
+priv fn changed_sources(old: zip.Archive, new: zip.Archive) -> Set<str> needs { std.tasks.Tasks } fails { Problem } {
+    let entries = new.entries()
+    let files = [i for i in 0..entries.len() if entries[i].path.ends_with(".java")]
+    let same = map_each(files, 32) { i => try same_entry(old, new, i) }?
+    let out: Set<str> = Set.new()
+    for n in 0..files.len() { if !same[n] { out.insert(entries[files[n]].path.clone()) } }
+    out
+}
+
+priv fn same_entry(old: zip.Archive, new: zip.Archive, i: u64) -> bool fails { Problem } {
+    let entry = new.entries()[i]
+    let .Some(at) = old.find(entry.path) else { return false }
+    // Different checksums are enough to know they differ, without decompressing them.
+    old.entries()[at].crc32 == entry.crc32 && jar_bytes(old, entry.path)? == jar_bytes(new, entry.path)?
 }
 
 priv fn is_text(path: str, bytes: [u8]) -> bool {

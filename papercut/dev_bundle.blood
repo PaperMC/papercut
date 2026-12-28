@@ -57,23 +57,23 @@ priv fn bundle_info(folder: str) -> Bundle needs { std.sys.Fs } fails { Problem 
 
 /// A patch for every file that differs from mache's, and the whole file if mache doesn't have it.
 priv fn World.source_patches(world: World, sources: [str]) -> Vec<zip.Entry> needs { Machine } fails { Problem } {
-    let mache = "${mache_sources(world.store, world.recipe, world.game, world.java()?)?.dir}/java"
-    let files: Vec<Pair> = []
+    let mache = open_jar("${mache_sources(world.store, world.recipe, world.game, world.java()?)?.dir}/sources.jar")?
+    let files: Vec<(str, str)> = []
     for folder in sources {
         for file in files_under(folder)? {
-            if file.ends_with(".java") { files.push(Pair { file: file.clone(), old: "$mache/$file", new: "$folder/$file" }) }
+            if file.ends_with(".java") { files.push((folder.clone(), file.clone())) }
         }
     }
     let entries: Vec<zip.Entry> = []
-    for made in move map_each(files, 16, { file => try source_patch(file) })? {
+    for made in move map_each(files, 16, { file => try source_patch(mache, "${file.0}/${file.1}", file.1) })? {
         if move made is .Some(entry) { entries.push(move entry) }
     }
     entries
 }
 
-priv fn source_patch(file: Pair) -> Option<zip.Entry> needs { std.sys.Fs } fails { Problem } {
-    if !exists(file.old) { return .Some(compress("$BUNDLE_PATCHES/${file.file}", read_bytes(file.new)?)?) }
+priv fn source_patch(mache: zip.Archive, source: str, file: str) -> Option<zip.Entry> needs { std.sys.Fs } fails { Problem } {
+    if mache.find(file) is .None { return .Some(compress("$BUNDLE_PATCHES/$file", read_bytes(source)?)?) }
     // These patches aren't kept in Git, so full line numbers in the headers don't cause extra changes.
-    let .Some(patch) = diff_one(file)? else { return .None }
-    .Some(compress("$BUNDLE_PATCHES/${file.file}.patch", patch)?)
+    let .Some(patch) = diff_file(file, .Some(jar_text(mache, file)?), .Some(read_text(source)?), .Full) else { return .None }
+    .Some(compress("$BUNDLE_PATCHES/$file.patch", patch)?)
 }
