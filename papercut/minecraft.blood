@@ -175,16 +175,20 @@ priv fn run_codebook(store: Store, recipe: Recipe, game: Vanilla, java: Java) ->
         say("Running codebook")
         let tools = store.fetch([recipe.codebook.clone(), recipe.constants.clone()])?
         let args: Vec<str> = ["-Xmx2G", "-jar", tools[0].clone()]
-        // Codebook splits this at every `:` without a `\` after it, on Windows too.
-        let libraries = std.text.join(game.libraries, ":")
-        if std.os.windows() { libraries = libraries.replace("/", "\\") }
         for arg in recipe.codebook_args {
+            if arg.contains("{inputClasspath}") {
+                // One by one, because what goes between them depends on the version of codebook. Up to 2.1.0, it
+                // also splits at a `:` that has no `\` after it, like in `C:/`.
+                for library in game.libraries {
+                    args.push(arg.replace("{inputClasspath}", if std.os.windows() { library.replace("/", "\\") } else { library }))
+                }
+                continue
+            }
             args.push(arg
                 .replace("{tempDir}", "$out/tmp")
                 .replace("{constantsFile}", tools[1])
                 .replace("{output}", "$out/named.jar")
-                .replace("{input}", game.jar)
-                .replace("{inputClasspath}", libraries))
+                .replace("{input}", game.jar))
         }
         make_dir("$out/tmp")?
         let _ = run(command(java.program, args), "run codebook")?
