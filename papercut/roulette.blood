@@ -225,7 +225,7 @@ priv fn Roulette.reapply(r: Roulette) needs { Machine } fails { Problem } {
 priv fn Roulette.check_clean(r: Roulette) needs { Machine } fails { Problem } {
     let dir = r.checkout.dir
     check_sources(dir, "apply-or-move")?
-    let changes = git(dir, ["status", "--porcelain"])?
+    let changes = r.checkout.status(["--porcelain"])?
     if changes != "" { fail problem("$dir has changes. Finish the last patches, or commit them:\n${without_end(changes, "\n")}") }
 }
 

@@ -59,6 +59,14 @@ pub fn Checkout.record(c: Checkout, state: Progress) needs { std.sys.Fs } fails 
 
 pub fn Checkout.head(c: Checkout) -> str needs { std.sys.Process } fails { Problem } { git(c.dir, ["rev-parse", "HEAD"])?.trim() }
 
+/// What `git status` prints for scripts. Rebases write files with the person's own settings, such as
+/// Windows line endings, and without those settings Git would see the files as changed.
+pub fn Checkout.status(c: Checkout, options: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["status", "--untracked-files=normal"]
+    args.append_cloned(options)
+    run(c.command(args), "check ${c.dir} for changes")?
+}
+
 /// A `git am` or rebase that stopped halfway.
 pub fn Checkout.busy(c: Checkout) -> bool needs { std.sys.Fs } {
     exists("${c.dir}/.git/rebase-apply") || exists("${c.dir}/.git/rebase-merge")
@@ -157,7 +165,7 @@ pub fn Checkout.clean(c: Checkout) -> bool needs { Machine } fails { Problem } {
     let state = c.applied()
     if state.head == "" || c.busy() { return false }
     // One call for both the commit and the changes, because starting Git is slow on Windows.
-    let status = git(c.dir, ["status", "--porcelain=v2", "--branch"])?.trim().lines()
+    let status = c.status(["--porcelain=v2", "--branch"])?.trim().lines()
     status[0] == "# branch.oid ${state.head}" && status.all({ line => line.starts_with("# ") })
 }
 
@@ -380,13 +388,13 @@ pub fn Checkout.check_ready(c: Checkout) needs { std.sys.Fs, std.sys.Process, st
     check_sources(c.dir, "apply")?
     // Until then, only some of the commits are there. The second one is what older kinds of rebase leave.
     if exists("${c.dir}/.git/rebase-merge") || exists("${c.dir}/.git/rebase-apply/rebasing") { fail problem("there's an unfinished rebase in ${c.dir}. Finish it with `git rebase --continue`, or drop it with `git rebase --abort`") }
-    if git(c.dir, ["status", "--porcelain"])? != "" { say("${c.name}: skipping uncommitted changes in ${c.dir}") }
+    if c.status(["--porcelain"])? != "" { say("${c.name}: skipping uncommitted changes in ${c.dir}") }
 }
 
 /// Moves uncommitted changes into the `file` commit, below the feature patches.
 pub fn Checkout.fixup(c: Checkout) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Problem } {
     check_sources(c.dir, "apply")?
-    if git(c.dir, ["status", "--porcelain"])? == "" { fail problem("nothing to fix up in ${c.dir}") }
+    if c.status(["--porcelain"])? == "" { fail problem("nothing to fix up in ${c.dir}") }
     let _ = run(c.command(["add", "."]), "add the changes")?
     let _ = run(c.command(["commit", "-q", "--fixup", "file"]), "commit the changes")?
     let rebase = c.command(["rebase", "-q", "-i", "--autosquash", "base"])

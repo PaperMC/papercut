@@ -619,6 +619,21 @@ test "problems say where to look" {
     }
 }
 
+test "Windows line endings aren't changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        repository_with(root, [("a.java", "1\n2\n")])?
+        let _ = git(root, ["config", "core.autocrlf", "true"])?
+        let c = Checkout { name: "x", dir: root.clone(), patches: "", features: "", rejects: "", git_patches: false }
+        write_file("$root/a.java", std.bytes.of_str("1\r\n2\r\n"))?
+        assert c.status(["--porcelain"])? == ""
+        write_file("$root/a.java", std.bytes.of_str("1\r\n3\r\n"))?
+        assert c.status(["--porcelain"])? == " M a.java\n"
+    }
+}
+
 test "feature patches before the first changed one stay" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let temp = std.r#test.TempDir.with_prefix("papercut-")?
