@@ -146,16 +146,19 @@ pub fn Checkout.files_key(c: Checkout, base: Base, old: Option<Before>) -> str n
 }
 
 /// Whether the `file` commit is already right.
-pub fn Checkout.has_files(c: Checkout, key: str) -> bool needs { Machine } fails { Problem } {
+pub fn Checkout.has_files(c: Checkout, key: str) -> bool needs { Machine } {
     if !exists("${c.dir}/.git") { return false }
     let state = c.applied()
-    state.files == key && has_ref(c.dir, "refs/tags/file") && c.file_commit()? == state.file
+    state.files == key && (try c.file_commit()) is .Ok(file) && file == state.file
 }
 
 /// Whether nothing changed since papercut's last command.
 pub fn Checkout.clean(c: Checkout) -> bool needs { Machine } fails { Problem } {
     let state = c.applied()
-    state.head != "" && !c.busy() && git(c.dir, ["status", "--porcelain"])? == "" && c.head()? == state.head
+    if state.head == "" || c.busy() { return false }
+    // One call for both the commit and the changes, because starting Git is slow on Windows.
+    let status = git(c.dir, ["status", "--porcelain=v2", "--branch"])?.trim().lines()
+    status[0] == "# branch.oid ${state.head}" && status.all({ line => line.starts_with("# ") })
 }
 
 /// Resets the folder to the base and applies the file patches. Everything that isn't in the patches is
@@ -164,10 +167,10 @@ pub fn Checkout.clean(c: Checkout) -> bool needs { Machine } fails { Problem } {
 pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, options: diffpatch.Options, then_features: bool) -> FilesResult needs { Machine } fails { Problem } {
     let key = c.files_key(base, old)?
     let fuzzy = options.mode is .Fuzzy
-    if !fuzzy && c.has_files(key)? {
+    if !fuzzy && c.has_files(key) {
         if then_features { return .Kept }
-        let file = c.file_commit()?
-        if c.clean()? && c.head()? == file {
+        let Progress { file, head, .. } = c.applied()
+        if head == file && c.clean()? {
             say("${c.name}: file patches already up to date")
             return .Kept
         }
@@ -208,7 +211,7 @@ pub fn Checkout.apply_files(c: Checkout, base: Base, old: Option<Before>, option
 pub fn Checkout.apply_features(c: Checkout, base: Base, old: Option<Before>, ready: bool) -> bool needs { Machine } fails { Problem } {
     let state = c.applied()
     let key = feature_hash(c.features)?
-    if state.features == key && c.has_files(c.files_key(base, old)?)? && c.clean()? {
+    if state.features == key && c.has_files(c.files_key(base, old)?) && c.clean()? {
         say("${c.name}: already up to date")
         return true
     }
