@@ -81,11 +81,14 @@ priv fn leaf(path: str) -> str {
 priv fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     if !exists(root) { return out }
-    let options = walk.Options.new([root.clone()])
+    let options = walk.Options.from_strs([root.clone()])
     options.hidden = true
     options.no_ignore = true
     let files = walk.Walk.new(options)
-    while files.next() is .Some(entry) { if entry.kind != .Dir { out.push(entry.rel.clone()) } }
+    while files.next() is .Some(entry) {
+        if entry.kind == .Dir { continue }
+        out.push(entry.rel.to_str() catch { _ => fail problem("${entry.path.display_safe()} isn't a valid UTF-8 name") })
+    }
     if files.all_errors().len() > 0 { fail problem("can't list $root: ${files.all_errors()[0]}") }
     out.sort()
     out
