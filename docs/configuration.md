@@ -91,7 +91,7 @@ The path starts at the folder with `papercutw` in it, or is absolute. Gradle use
 
 Minecraft comes from Mojang, and everything else from `downloads.repositories`, in order. Each one is an `https://` URL or `mavenLocal`, and there are no defaults.
 
-- **Releases** are locked in `papercut.lock`, and have to match its hashes, also in `mavenLocal`.
+- **Releases** are locked in `papercut.lock`, and have to match its hashes, also in `mavenLocal`. `apply` updates it. To only do that, for example in a workflow that updates versions, run `papercut lock`.
 - **Snapshots** work like in Gradle: a remote one is checked for a newer build after 24 hours, or right away with `--refresh-dependencies`.
 - **Gradle's proxy and login settings** don't apply, and neither does `maven.repo.local`.
 

@@ -64,6 +64,7 @@ priv fn execute(move command: Cli, user: User) -> u8 needs { Machine } fails { P
         .ApplyOrMove { targets, downloads } => apply_or_move(Request.new(targets, downloads, user, diffpatch.Options {}))?,
         .Rebuild { targets, downloads } => rebuild(Request.new(targets.targets, downloads, user, diffpatch.Options {}))?,
         .Fixup { targets, downloads } => fixup(Request.new(targets, downloads, user, diffpatch.Options {}))?,
+        .Lock { downloads } => update_lock(Request.new([], downloads, user, diffpatch.Options {}))?,
         .Roulette(roulette) => run_roulette(move roulette, user)?,
         .Wrapper { version, own_files } => { if own_files { write_own_files()? } else { write_wrapper(version ?? VERSION)? }; 0 },
         .Schema => { write_schema()?; 0 },
@@ -116,6 +117,14 @@ priv fn fixup(request: Request) -> u8 needs { Machine } fails { Problem } {
     for task in file_plan(config, request.targets, "fixup", { task => !(task is .Features || task is .DirFeatures(_) || task is .SingleFiles) })? {
         config.checkout(task)?.fixup()?
     }
+    0
+}
+
+priv fn update_lock(request: Request) -> u8 needs { Machine } fails { Problem } {
+    let lock = request.lock()?
+    defer std.sys.Fs.close_quiet(move lock)
+    let config = request.config()?
+    let _ = open_own(config, request)?
     0
 }
 

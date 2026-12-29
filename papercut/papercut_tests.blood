@@ -183,6 +183,11 @@ test "userdev options" {
     assert (try parsed(["userdev", "--bundle", "b", "--java", "j"])) is .Err(_)
 }
 
+test "lock takes no targets" {
+    assert parsed(["lock"])? is .Lock { .. } && parsed(["lock", "--refresh-dependencies"])? is .Lock { .. }
+    assert (try parsed(["lock", "sources"])) is .Err(_)
+}
+
 test "Gradle's commands" {
     let .DevBundle { bundler, sources, libraries, out } = parsed(["dev-bundle", "--bundler", "j", "--source", "a", "--source", "b", "--libraries", "l", "--output", "o"])? else { assert false; return }
     assert sources.len() == 2 && sources[0] == "a" && sources[1] == "b" && bundler == "j" && libraries == "l" && out.output == "o"

@@ -28,6 +28,8 @@ pub enum Cli {
         targets: Vec<str>,
         downloads: DownloadArgs,
     },
+    @cli.Command(help: "Update papercut.lock after papercut.json changed, without applying anything")
+    Lock { downloads: DownloadArgs },
     @cli.Command(help: "Share the work on rejected patches during a Minecraft update")
     Roulette(RouletteCommand),
     @cli.Command(help: "Write the schema of papercut.json, which editors use, to papercut/schema.json")
