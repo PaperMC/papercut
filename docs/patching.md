@@ -36,11 +36,12 @@ Without it, a hunk can only move up or down. If it's exactly where its header sa
 ## Updating Minecraft
 
 1. Set the new mache version, or in a fork, the new upstream commit. In mache, set the new Minecraft version and rename its folder. Set `updatingFrom` to the full hash of your own project's last commit before that.
-2. Run `papercut apply-or-move sources`. In a fork, also for each upstream folder, such as `paper-server`.
-3. That moved the patches that don't fit to the rejected folder. Work through them by hand, or with [patch roulette](#patch-roulette).
-4. `fixup`, then `rebuild`.
-5. Apply the feature patches when you're ready for them.
-6. Remove `updatingFrom` when the update is done.
+2. Move the feature patches to a folder next to `features`, such as `features_unapplied`. `rebuild` deletes the ones in `features` that aren't applied, also in folders inside it.
+3. Run `papercut apply-or-move sources`. In a fork, also for each upstream folder, such as `paper-server`.
+4. That moved the patches that don't fit to the rejected folder. Work through them by hand, or with [patch roulette](#patch-roulette).
+5. `fixup`, then `rebuild`.
+6. Move the feature patches back one at a time. `apply` each one, fix what doesn't fit, and `rebuild`.
+7. Remove `updatingFrom` when the update is done.
 
 `updatingFrom` gives Git the files your patches were made for, which it needs to merge them. The new Minecraft also goes on top of the old one in the same history, so blame goes back past the update. While it's set, `apply` doesn't touch the rejected folder, or write `.rej` files for sources.
 
