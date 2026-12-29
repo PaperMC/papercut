@@ -41,7 +41,7 @@ pub struct Checkout { name: str, dir: str, patches: str, features: str, rejects:
 /// Git for patches and merges in this folder.
 pub fn Checkout.command(c: Checkout, args: Vec<str>) -> std.sys.Command {
     if !c.personal { return git_command(c.dir, args) }
-    let all: Vec<str> = ["-C", c.dir.clone(), "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "core.safecrlf=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+    let all: Vec<str> = ["-C", c.dir.clone(), "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", LONG_PATHS, "-c", "core.safecrlf=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0"]
     all.append_cloned(args)
     command("git", all)
 }
@@ -144,6 +144,8 @@ pub fn Checkout.open(c: Checkout) needs { Machine } fails { Problem } {
     let _ = git(c.dir, ["config", "tag.gpgSign", "false"])?
     // Otherwise someone's own folder for hooks would turn off papercut's.
     let _ = git(c.dir, ["config", "core.hooksPath", ".git/hooks"])?
+    // So people's own Git commands work here too.
+    if std.os.windows() { let _ = git(c.dir, ["config", "core.longpaths", "true"])? }
     if exists("${c.dir}/.git/rebase-apply") { let _ = git(c.dir, ["am", "--abort"])? }
     if exists("${c.dir}/.git/rebase-merge") { let _ = git(c.dir, ["rebase", "--abort"])? }
 }
@@ -328,7 +330,7 @@ pub fn Checkout.rebuild_files(c: Checkout) needs { Machine } fails { Problem } {
 /// Stages a rebuilt patch folder in the project's own repository.
 priv fn stage(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
     make_dir(dir)?
-    change_index(command("git", ["-C", dir.clone(), "add", "-A", "."]), "stage the patches in $dir")?
+    change_index(command("git", ["-C", dir.clone(), "-c", LONG_PATHS, "add", "-A", "."]), "stage the patches in $dir")?
 }
 
 /// Rewrites the feature patches from the commits after `file`, so the folder holds exactly those.
@@ -370,7 +372,7 @@ priv fn drop_index_changes(dir: str) needs { std.sys.Process, std.sys.Env, std.s
     let diff = plain_git(dir, ["diff", "--diff-algorithm=myers", "--staged", "--no-renames", "--no-color", "--no-ext-diff", "--relative", "--src-prefix=a/", "--dst-prefix=b/", "--", "."])
     let same = [file.clone() for (file, part) in diff_parts(run(diff, "compare the patches")?) if !part.lines().any(is_real_change)]
     if same.len() == 0 { return }
-    let args: Vec<str> = ["-C", dir.clone(), "restore", "--source=HEAD", "--staged", "--worktree", "--"]
+    let args: Vec<str> = ["-C", dir.clone(), "-c", LONG_PATHS, "restore", "--source=HEAD", "--staged", "--worktree", "--"]
     args.append_move(same)
     change_index(command("git", args), "restore patches that didn't change")?
 }

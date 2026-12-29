@@ -24,12 +24,14 @@ priv fn dir_checkout(config: Config, set: UpstreamDir) -> Checkout {
 }
 
 /// The folder a task works in.
-pub fn Config.checkout(config: Config, task: Task) -> Checkout {
-    match task {
+pub fn Config.checkout(config: Config, task: Task) -> Checkout needs { std.sys.Fs } fails { Problem } {
+    let c = match task {
         .Resources => resource_checkout(config),
         .DirFiles(i) | .DirFeatures(i) => dir_checkout(config, config.upstream_dirs[i]),
         _ => source_checkout(config),
     }
+    // Rebuilding needs this too, because the path of a patch is longer than its file's.
+    Checkout { dir: roomy(c.dir)?, patches: roomy(c.patches)?, features: roomy(c.features)?, rejects: roomy(c.rejects)?, ..c }
 }
 
 /// Opens the project in the current folder, and brings its lock up to date.
@@ -57,13 +59,13 @@ priv fn apply_project(config: Config, request: Request) -> u8 needs { Machine } 
             .Resources | .Sources | .DirFiles(_) => {
                 let (base, old) = task_base(world, config, task)?
                 let next = feature_task(tasks, task)
-                let result = config.checkout(task).apply_files(base, old, request.options, next is .Some(_))?
+                let result = config.checkout(task)?.apply_files(base, old, request.options, next is .Some(_))?
                 if result is .Applied { ready = next }
                 !(result is .Rejected)
             },
             .Features | .DirFeatures(_) => {
                 let (base, old) = task_base(world, config, task)?
-                config.checkout(task).apply_features(base, old, ready == .Some(task))?
+                config.checkout(task)?.apply_features(base, old, ready == .Some(task))?
             },
         }
         if !fits { return 1 }
@@ -86,7 +88,7 @@ priv fn move_project(config: Config, request: Request) -> u8 needs { Machine } f
     let world = open_own(config, request)?
     for task in tasks {
         let (base, old) = task_base(world, config, task)?
-        config.checkout(task).apply_or_move(base, old)?
+        config.checkout(task)?.apply_or_move(base, old)?
     }
     0
 }
@@ -98,8 +100,8 @@ priv fn rebuild_project(config: Config, request: Request) -> u8 needs { Machine 
                 let world = open_own(config, request)?
                 for file in config.upstream_files { rebuild_file(world, world.own(), file)? }
             },
-            .Resources | .Sources | .DirFiles(_) => { config.checkout(task).rebuild_files()? },
-            .Features | .DirFeatures(_) => { config.checkout(task).rebuild_features()? },
+            .Resources | .Sources | .DirFiles(_) => { config.checkout(task)?.rebuild_files()? },
+            .Features | .DirFeatures(_) => { config.checkout(task)?.rebuild_features()? },
         }
     }
     0

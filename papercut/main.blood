@@ -114,7 +114,7 @@ priv fn fixup(request: Request) -> u8 needs { Machine } fails { Problem } {
     defer std.sys.Fs.close_quiet(move lock)
     let config = request.config()?
     for task in file_plan(config, request.targets, "fixup", { task => !(task is .Features || task is .DirFeatures(_) || task is .SingleFiles) })? {
-        config.checkout(task).fixup()?
+        config.checkout(task)?.fixup()?
     }
     0
 }

@@ -22,7 +22,7 @@ pub struct Recipe {
 priv fn read_recipe(store: Store, mut pins: Pins, mc: Minecraft) -> Recipe needs { Machine } fails { Problem } {
     let folder = match mc.mache {
         .Some(.Published(name)) => unpack_mache(store, pins.artifact(store, "$name@zip")?)?.dir.clone(),
-        .Some(.Folder(path)) => path.clone(),
+        .Some(.Folder(path)) => roomy(path)?,
         .None => "",
     }
     if folder == "" { return pin_recipe(store, mut pins, Mache.of(mc), mc.side)? }

@@ -59,6 +59,7 @@ mache has the same commands as Paper, except for roulette. `apply` and `rebuild`
 - `rebuild` reads the commits, without stashing your changes and checking out `file`.
 - `format.*` and `diff.*` in your Git settings don't change the rebuilt patches.
 - The source folders only use their own Git hooks, which `fixup` needs, not your global ones.
+- On Windows, `core.longpaths` is on in the source folders.
 - A fork's upstream comes from the store, already patched, without anyone's personal Git settings.
 - Without a name and email in Git, papercut is the committer of feature patches.
 - There's no `upstream` remote. `upstream/main` exists as a ref.

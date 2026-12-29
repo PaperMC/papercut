@@ -68,13 +68,13 @@ priv const FORK: str = "{
 }"
 
 test "patch options belong to a patch set" {
-    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+    provide { std.sys.Host } {
         let defaults = FORK.replace("'name': 'z'", "'name': 'z', 'patchDefaults': { 'gitFilePatches': true, 'filterFeaturePatches': false }")
         let all = parse(defaults)?
-        assert all.checkout(.Sources).git_patches && all.checkout(.Resources).git_patches && all.checkout(.DirFiles(0)).git_patches
-        assert !all.checkout(.Sources).filter && !all.checkout(.DirFeatures(0)).filter
+        assert all.checkout(.Sources)?.git_patches && all.checkout(.Resources)?.git_patches && all.checkout(.DirFiles(0))?.git_patches
+        assert !all.checkout(.Sources)?.filter && !all.checkout(.DirFeatures(0))?.filter
         let one = parse(defaults.replace("'patches': 'q'", "'patches': { 'path': 'q', 'gitFilePatches': false }"))?
-        assert one.checkout(.Sources).git_patches && !one.checkout(.DirFiles(0)).git_patches && !one.checkout(.DirFeatures(0)).filter
+        assert one.checkout(.Sources)?.git_patches && !one.checkout(.DirFiles(0))?.git_patches && !one.checkout(.DirFeatures(0))?.filter
         assert one.upstream_dirs[0].patches.files == "q/files" && one.upstream_dirs[0].patches.rejects == "q/rejected"
         assert result(FORK.replace("'patches': 'q'", "'patches': { 'path': 'q', 'gitPatches': true }")).contains("gitPatches")
         assert result(FORK.replace("'name': 'z'", "'name': 'z', 'patchDefaults': { 'gitPatches': true }")).contains("gitPatches")
@@ -82,10 +82,10 @@ test "patch options belong to a patch set" {
 }
 
 test "a fork" {
-    provide { std.sys.Clock.Live, std.sys.Env.Empty } {
+    provide { std.sys.Host } {
         let config = parse(FORK)?
         assert config.upstream_dirs[0].patches.files == "q/files" && config.upstream_dirs[0].patches.features == "q/features"
-        assert config.checkout(.Sources).filter && !config.checkout(.Sources).git_patches
+        assert config.checkout(.Sources)?.filter && !config.checkout(.Sources)?.git_patches
         config.move_under("/store")
         assert config.minecraft.patches.sources == "/store/p/sources"
         assert config.minecraft.access_transformers == "" && config.upstream_dirs[0].output == "y-api"
@@ -513,6 +513,19 @@ test "a program is replaced as a whole" {
         replace_file(path, std.bytes.of_str("#!/bin/sh\necho hi\n"), 0o777)?
         assert files_under(parent_of(path))? == ["program"]
         assert std.os.windows() || run(command(path, []), "run it")? == "hi\n"
+    }
+}
+
+test "copies can have long paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Relative, because only those are limited on Windows
+        let root = "bin/copies-${std.enc.hex_str(random_bytes(8)?)}"
+        let all = absolute(root)?
+        defer discard(all)
+        let file = "${"a".repeat(120)}/${"b".repeat(120)}"
+        write_file("$all/from/$file", std.bytes.of_str("x"))?
+        copy_files("$all/from", "$root/to", [file.clone()])?
+        assert read_text("$all/to/$file")? == "x"
     }
 }
 

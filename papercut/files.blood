@@ -72,6 +72,13 @@ priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     std.sys.Fs.resolve(path) catch { e => fail problem("can't find $path: ${reason(e)}") }
 }
 
+/// The same folder, by a path that can have files with long names below it. Windows allows only 259 characters
+/// for the current folder and a relative path together, and says a longer one doesn't exist. Blood lifts that
+/// for absolute paths. While it copies a file, the name is up to 43 characters longer.
+priv fn roomy(folder: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if std.os.windows() && folder != "" { absolute(folder)? } else { folder.clone() }
+}
+
 priv fn leaf(path: str) -> str {
     std.path.file_name(path) ?? ""
 }
@@ -81,7 +88,7 @@ priv fn leaf(path: str) -> str {
 priv fn files_under(root: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let out: Vec<str> = []
     if !exists(root) { return out }
-    let options = walk.Options.from_strs([root.clone()])
+    let options = walk.Options.from_strs([roomy(root)?])
     options.hidden = true
     options.no_ignore = true
     let files = walk.Walk.new(options)
@@ -104,10 +111,11 @@ priv fn map_each<T: std.Shareable, U: std.Portable>(items: [T], share: u64, work
 
 /// Copies files between folders. The filesystem shares their contents when it can.
 priv fn copy_files(from: str, to: str, files: [str]) needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
+    let target = roomy(to)?
     let folders: Set<str> = Set.new()
-    for file in files { folders.insert(parent_of("$to/$file")) }
+    for file in files { folders.insert(parent_of("$target/$file")) }
     for folder in folders.items_view() { make_dir(folder)? }
-    let _ = map_each(files, 8) { file => try copy_file("$from/$file", "$to/$file") }?
+    let _ = map_each(files, 8) { file => try copy_file("$from/$file", "$target/$file") }?
 }
 
 priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Problem } {

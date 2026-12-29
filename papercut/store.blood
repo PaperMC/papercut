@@ -98,7 +98,8 @@ priv fn hash_file(path: str) -> str needs { std.sys.Fs } fails { Problem } { sha
 /// A hash of the names and contents of files.
 priv fn files_hash(dir: str, files: [str]) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Problem } {
     let all = std.bytes.Bytes.new()
-    let hashes = map_each(files, 32) { file => try hash_file("$dir/$file") }?
+    let folder = roomy(dir)?
+    let hashes = map_each(files, 32) { file => try hash_file("$folder/$file") }?
     for i in 0..files.len() { all.push_str("${files[i]}\n${hashes[i]}\n") }
     sha256_hex(all)
 }

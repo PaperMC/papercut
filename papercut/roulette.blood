@@ -134,7 +134,7 @@ priv fn open_roulette(request: Request) -> Roulette needs { Machine } fails { Pr
     let minecraft = open_own(config, request)?.chain[0].pins.new.minecraft.id.clone()
     let folder: Option<str> = if wanted[0] is .DirFiles(i) { .Some(config.upstream_dirs[i].output.clone()) } else { .None }
     Roulette {
-        checkout: config.checkout(wanted[0]), url: without_end(config.roulette, "/"), name: config.list_name(wanted[0], minecraft),
+        checkout: config.checkout(wanted[0])?, url: without_end(config.roulette, "/"), name: config.list_name(wanted[0], minecraft),
         login: open_login(config.roulette)?, target: if all.len() > 1 { " ${folder ?? "sources"}" } else { "" }, file: "$LOCAL_FILES/roulette/$minecraft/${folder ?? "minecraft"}.json",
     }
 }

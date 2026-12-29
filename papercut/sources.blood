@@ -131,7 +131,8 @@ priv fn access_transformers(mc: Minecraft) -> Vec<Transformers> needs { std.sys.
 
 priv fn feature_patches(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     if dir == "" { return [] }
-    ["$dir/$file" for file in files_under(dir)? if file.ends_with(".patch") && !file.contains("/")]
+    let folder = roomy(dir)?
+    ["$folder/$file" for file in files_under(folder)? if file.ends_with(".patch") && !file.contains("/")]
 }
 
 /// Every file the project's source patches change.

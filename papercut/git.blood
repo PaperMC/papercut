@@ -2,10 +2,13 @@ namespace papercut
 
 priv fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } { run(git_command(dir, args), "run git ${args[0]}")? }
 
+/// Lets Git for Windows use paths of 260 characters and more. Other systems ignore it.
+priv const LONG_PATHS: str = "core.longpaths=true"
+
 /// Calls `git`, because Blood's `git` package only reads. This is without personal settings, so papercut's bookkeeping is the same for everyone.
 priv fn git_command(dir: str, args: Vec<str>) -> std.sys.Command {
     let all: Vec<str> = ["-C", dir.clone(), "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false", "-c", "core.hooksPath=/dev/null", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
-        "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null", "-c", "user.name=papercut", "-c", "user.email=papercut@localhost"]
+        "-c", LONG_PATHS, "-c", "core.autocrlf=false", "-c", "core.attributesFile=/dev/null", "-c", "user.name=papercut", "-c", "user.email=papercut@localhost"]
     all.append_cloned(args)
     command("git", all)
 }
@@ -36,7 +39,7 @@ priv fn plain_git(dir: str, args: Vec<str>) -> std.sys.Command needs { std.sys.E
 priv fn init(dir: str, branch: str) needs { std.sys.Process } fails { Problem } { let _ = git(dir, ["init", "-q", "--object-format=sha1", "-b", branch.clone()])? }
 
 priv fn git_with_index(dir: str, index: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Problem } {
-    let all: Vec<str> = ["-C", dir.clone()]
+    let all: Vec<str> = ["-C", dir.clone(), "-c", LONG_PATHS]
     // `git rm` insists on a folder of files, even when it only changes the index.
     if args[0] == "rm" { all.push("--work-tree=${parent_of(index)}") }
     all.append_cloned(args)
@@ -49,7 +52,7 @@ priv fn git_with_index(dir: str, index: str, args: Vec<str>) -> str needs { std.
 /// know the folder, or Git misses files that changed in the same second. This uses the person's own settings,
 /// such as `core.autocrlf`, because the files were checked out with them.
 priv fn git_with_files(repository: str, folder: str, index: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env } fails { Problem } {
-    let all: Vec<str> = ["-C", folder.clone(), "-c", "core.fsmonitor=false", "--git-dir=$repository", "--work-tree=$folder"]
+    let all: Vec<str> = ["-C", folder.clone(), "-c", LONG_PATHS, "-c", "core.fsmonitor=false", "--git-dir=$repository", "--work-tree=$folder"]
     all.append_cloned(args)
     let git = command("git", all)
     git.env = .Some(with_variables([("GIT_INDEX_FILE", index.clone())]))
