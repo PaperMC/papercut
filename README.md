@@ -47,7 +47,7 @@ Copy `papercutw`, `papercutw.bat` and the `papercut` folder from the upstream's 
 
 ## Building
 
-Building papercut needs Blood 0.0.26.
+Building papercut needs Blood 0.0.29.
 
 ```sh
 blood pkg fetch
