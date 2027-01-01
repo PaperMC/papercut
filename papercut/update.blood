@@ -14,7 +14,7 @@ pub struct Before {
 priv fn update_base(store: Store, old: Before, new: Base) -> Base needs { Machine } fails { Problem } {
     let step = store.step("update", ["1", old.key.clone(), new.key.clone()]) { dir =>
         let _ = git(dir, ["clone", "-q", new.repo.clone(), dir.clone()])?
-        let _ = git(dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", old.repo.clone(), "+refs/tags/Vanilla:refs/old/Vanilla"])?
+        fetch(dir, old.repo, ["+refs/tags/Vanilla:refs/old/Vanilla"])?
         let commits = git(dir, ["rev-list", "--reverse", "refs/heads/main"])?.trim().lines()
         let parent = git(dir, ["rev-parse", "refs/old/Vanilla^{commit}"])?.trim()
         let moved: Map<str, str> = Map.new()

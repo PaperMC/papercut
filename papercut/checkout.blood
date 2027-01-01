@@ -79,12 +79,12 @@ pub fn Checkout.start(c: Checkout, base: Base, old: Option<Before>) -> bool need
     let copied = if fresh { c.copy_from(base.repo)? } else { Copied { objects: false, files: false } }
     c.record(Progress {})?
     if copied.objects { c.copy_refs(base)? } else {
-        let fetch: Vec<str> = ["fetch", "-q", "--no-tags", "--no-write-fetch-head", base.repo.clone(), "+${base.ref}:refs/remotes/upstream/main"]
-        if base.tags { fetch.push("+refs/tags/*:refs/tags/*") }
-        let _ = git(c.dir, fetch)?
+        let refs: Vec<str> = ["+${base.ref}:refs/remotes/upstream/main"]
+        if base.tags { refs.push("+refs/tags/*:refs/tags/*") }
+        fetch(c.dir, base.repo, refs)?
     }
     if old is .Some(o) {
-        let _ = git(c.dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", o.repo.clone(), "+refs/tags/base:refs/old/base", "+refs/tags/file:refs/old/file", "+refs/heads/main:refs/old/main"])?
+        fetch(c.dir, o.repo, ["+refs/tags/base:refs/old/base", "+refs/tags/file:refs/old/file", "+refs/heads/main:refs/old/main"])?
     }
     // The files that were copied are the ones on the base's `main`.
     if copied.files && base.ref == "refs/heads/main" { let _ = git(c.dir, ["update-ref", "refs/heads/main", "refs/remotes/upstream/main"])? } else { c.reset_to("upstream/main")? }

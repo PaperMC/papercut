@@ -59,6 +59,14 @@ priv fn git_with_files(repository: str, folder: str, index: str, args: Vec<str>)
     run(git, "run git ${args[0]} in $folder")?
 }
 
+/// Fetches refs of another repository. If that's a shallow clone, this takes over where its history ends, which Git
+/// doesn't do by itself.
+priv fn fetch(dir: str, from: str, refs: Vec<str>) needs { std.sys.Process } fails { Problem } {
+    let args: Vec<str> = ["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--update-shallow", from.clone()]
+    args.append_cloned(refs)
+    let _ = git(dir, args)?
+}
+
 /// A new repository whose first commit is empty, so everything has a commit to go on top of.
 priv fn new_repository(dir: str) needs { std.sys.Process } fails { Problem } {
     init(dir, "main")?

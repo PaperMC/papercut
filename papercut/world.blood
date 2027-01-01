@@ -188,7 +188,7 @@ pub fn Store.mirror(store: Store, from: Upstream) -> str needs { std.sys.Fs, std
     if !has_commit(dir, from.commit) {
         say("Fetching ${from.name}")
         // Without a ref, Git's cleanup would remove the commit.
-        let _ = git(dir, ["fetch", "-q", "--no-tags", "--no-write-fetch-head", from.git.clone(), "+${from.commit}:refs/commits/${from.commit}"])?
+        fetch(dir, from.git, ["+${from.commit}:refs/commits/${from.commit}"])?
     }
     mark_used(dir)
     dir

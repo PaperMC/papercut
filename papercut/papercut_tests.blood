@@ -728,6 +728,26 @@ test "a local upstream is read again when it changes" {
     }
 }
 
+test "a local upstream can be a shallow clone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let temp = std.r#test.TempDir.with_prefix("papercut-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        repository_with("$root/full", [("a.txt", "one\n")])?
+        let _ = git("$root", ["clone", "-q", "--depth=1", "file://$root/full", "paper"])?
+        let store = Store { root: "$root/store" }
+        let c = Checkout { name: "x", dir: "$root/out", patches: "$root/patches", features: "", rejects: "$root/rejected", git_patches: false, personal: false }
+        // The first time copies the store's objects, and the second time fetches them.
+        for text in ["two\n", "three\n"] {
+            write_file("$root/paper/a.txt", std.bytes.of_str(text))?
+            let now = store.snapshot(Upstream { name: "paper", path: "$root/paper" })? ?? fail problem("no commit")
+            let _ = c.start(Base { repo: store.mirror(now)?, ref: "refs/commits/${now.commit}", tags: false, key: text.clone() }, .None)?
+            assert read_text("${c.dir}/a.txt")? == text
+            assert git(c.dir, ["rev-list", "--count", "HEAD"])? == "2\n"
+        }
+    }
+}
+
 test "the wrapper's properties come from the hashes in the repository" {
     let release = "https://b.com/m/io/papermc/papercut/9.8.7/papercut-9.8.7"
     let hash = sha256_hex(std.bytes.of_str("papercut"))
